@@ -135,7 +135,7 @@ def brains():
 
 def provider_name(url):
     host = urlparse(url).netloc
-    for needle, name in (("googleapis", "Google Gemini"), ("groq", "Groq"), ("cerebras", "Cerebras"),
+    for needle, name in (("googleapis", "Google Gemini"), ("groq", "Groq"), ("huggingface", "Hugging Face"),("cerebras", "Cerebras"),
                          ("openrouter", "OpenRouter"), ("mistral", "Mistral")):
         if needle in host:
             return name

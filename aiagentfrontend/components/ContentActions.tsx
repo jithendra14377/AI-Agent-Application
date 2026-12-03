@@ -2,7 +2,7 @@
 /* eslint-disable @next/next/no-img-element */
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Eye, MoreHorizontal, Pencil, Trash2, X } from "lucide-react";
+import { Eye, MoreHorizontal, Pencil, Send, Trash2, X } from "lucide-react";
 import { api } from "@/lib/api";
 
 export type ActionJob = { id: number; status: string; title?: string | null };
@@ -118,6 +118,20 @@ export function ContentActions({ job, onChanged, onDeleted, variant = "header" }
     }
   }
 
+    const canSend = job.status === "draft" || job.status === "rejected";
+
+  async function sendApproval() {
+    setMenu(false); setBusy(true);
+    try {
+      await api(`/jobs/${job.id}/submit`, { method: "POST" });
+      onChanged();
+    } catch (e) {
+      alert((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const trigger = variant === "card"
     ? "grid h-8 w-8 place-items-center rounded-full border border-white/25 bg-black/55 hover:bg-black/80"
     : "grid h-8 w-8 place-items-center rounded-lg border border-violet-400/40 bg-white/5 hover:bg-white/10";
@@ -134,6 +148,11 @@ export function ContentActions({ job, onChanged, onDeleted, variant = "header" }
           <button role="menuitem" type="button" onClick={() => openFull("view")} className={item}>
             <Eye className="h-4 w-4" /> View
           </button>
+          {canSend && (
+            <button role="menuitem" type="button" disabled={busy} onClick={sendApproval} className={item}>
+              <Send className="h-4 w-4" /> Send for approval
+            </button>
+          )}
           <button role="menuitem" type="button" disabled={!canEdit} onClick={() => openFull("edit")}
             title={canEdit ? undefined : "Only drafts, rejected items and items awaiting approval can be edited"} className={item}>
             <Pencil className="h-4 w-4" /> Edit

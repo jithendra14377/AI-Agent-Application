@@ -9,12 +9,14 @@ import {
 import { BrandLogo, type Brand } from "@/components/BrandLogo";
 import { api } from "@/lib/api";
 import { ContentActions } from "@/components/ContentActions";
+import { ApprovalPrompt } from "@/components/ApprovalPrompt";
 
 type Step = { id: number; step_no: number; tool_name: string; status: "running" | "done" | "failed"; output: { error?: string; summary?: string } | null };
 type Job = {
   id: number; status: string; seo_title: string | null; description: string | null;
   hashtags: string[]; copy_by_platform: Record<string, string>;
-  steps: Step[]; assets: { id: number; kind: "image" | "video" }[];
+  steps: Step[]; assets: { id: number; kind: "image" | "video" }[]; post_code?: string;
+  // steps: Step[]; assets: { id: number; kind: "image" | "video" }[];
 };
 type JobItem = { id: number; status: string; seo_title: string | null; instruction: string; created_at: string; thumb: number | null; images: number; has_video: boolean; aspect: string };
 type CType = { key: string; label: string; hint: string };
@@ -68,6 +70,11 @@ const STEP_LABEL: Record<string, string> = {
 const STATUS_TEXT: Record<string, string> = {
   generating: "The agent is working…",
   pending_approval: "Waiting for manager approval. Nothing has been posted.",
+  draft: "Ready. Check it, then send it to the admin for approval. You can also do this later from the ⋯ menu.",
+  approved: "Approved by the admin. The agent is posting it. Follow it in Pending Actions.",
+  rejected: "The admin revoked this. Read the reason in Pending Actions, edit it, and send it again.",
+  published: "Posted. See the details in Pending Actions.",
+  // pending_approval: "Waiting for manager approval. Nothing has been posted.",
   failed: "The agent could not finish. See the error above.",
 };
 const BADGE: Record<string, { label: string; cls: string }> = {
@@ -114,6 +121,9 @@ export default function ContentStudio() {
   const [statusF, setStatusF] = useState("all");
   const fileRef = useRef<HTMLInputElement>(null);
   const topRef = useRef<HTMLDivElement>(null);
+  const startedRef = useRef<number | null>(null);
+  const [ask, setAsk] = useState(false);
+  const [asking, setAsking] = useState(false);
 
   const loadJobs = useCallback(() => {
     api<JobItem[]>("/jobs").then(setJobs).catch(() => {});
@@ -145,7 +155,9 @@ export default function ContentStudio() {
         const j = await api<Job>(`/jobs/${jobId}`);
         if (stop) return;
         setJob(j);
+        if (j.status === "draft" && startedRef.current === jobId) { startedRef.current = null; setAsk(true); }
         if (j.status !== "generating") { loadJobs(); return; }
+        // if (j.status !== "generating") { loadJobs(); return; }
       } catch (e) {
         setError("Could not load the job: " + (e as Error).message);
         return;
@@ -194,6 +206,8 @@ export default function ContentStudio() {
       fd.append("model", model);
       files.forEach((f) => fd.append("files", f));
       const { id } = await api<{ id: number }>("/jobs", { method: "POST", body: fd });
+      startedRef.current = id;
+      // const { id } = await api<{ id: number }>("/jobs", { method: "POST", body: fd });
       setJobId(id);
       setRtab("preview");
       loadJobs();
@@ -212,6 +226,22 @@ export default function ContentStudio() {
   function openJob(id: number) {
     setTab("create"); setError(""); setJob(null); setJobId(id); setRtab("preview");
     topRef.current?.scrollIntoView({ behavior: "smooth" });
+  }
+
+    async function sendForApproval() {
+    if (!jobId) return;
+    setAsking(true);
+    try {
+      await api(`/jobs/${jobId}/submit`, { method: "POST" });
+      setAsk(false);
+      setJob(await api<Job>(`/jobs/${jobId}`));
+      loadJobs();
+    } catch (e) {
+      setAsk(false);
+      setError((e as Error).message);
+    } finally {
+      setAsking(false);
+    }
   }
 
   const working = starting || job?.status === "generating";
@@ -304,6 +334,7 @@ export default function ContentStudio() {
 
   return (
     <div className="pb-4">
+      <ApprovalPrompt open={ask} busy={asking} onOk={sendForApproval} onCancel={() => setAsk(false)} />
       <div ref={topRef} className="sf-panel mb-3 flex flex-wrap items-center justify-between gap-3 px-5 py-3">
         <div className="flex items-center gap-3">
           <span className="grid h-11 w-11 place-items-center rounded-xl border border-violet-400/40 bg-white/5">
@@ -494,7 +525,7 @@ export default function ContentStudio() {
                 {job && (
                   <>
                     <details open={job.status === "generating" || job.status === "failed"} className="mb-3 rounded-lg border border-violet-400/20 bg-white/5 p-3">
-                      <summary className="cursor-pointer text-sm font-semibold">Agent progress</summary>
+                      <summary className="cursor-pointer text-sm font-semibold">Agent progress{job.post_code ? ` · Posting ID: ${job.post_code}` : ""}</summary>
                       <ul className="mt-2 space-y-2 text-sm">
                         {job.steps.map((s) => (
                           <li key={s.id}>

@@ -13,6 +13,7 @@ const PAGES: Record<string, { title: string; note: string }> = {
   reports: { title: "Reports & Analytics", note: "Downloadable reports. The dashboard already exports a CSV." },
   audit: { title: "Audit Logs", note: "The full history of who did what. Built next." },
   announcements: { title: "Announcements", note: "Messages shown to all users." },
+  moderation: { title: "Content Moderation", note: "Flagged or reported content. Approvals live in Approval Workflows." },
   support: { title: "Support & Tickets", note: "A help desk for your users." },
 };
 

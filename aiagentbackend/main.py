@@ -16,6 +16,7 @@ from psycopg_pool import ConnectionPool
 from pydantic import BaseModel
 from agent import PLATFORMS, brains, model_options, provider_name, run_agent
 from content_types import CONTENT_TYPES
+from publisher import notify, notify_admins, post_code, publish_job, publish_mode
 
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
@@ -457,7 +458,7 @@ def get_job_or_404(job_id: int, user: dict):
     with pool.connection() as conn:
         job = conn.execute(
             "SELECT id, owner_id, status, instruction, seo_title, description, hashtags, "
-            "copy_by_platform, created_at,rejection_reason  FROM content_jobs WHERE id = %s",
+            "copy_by_platform, created_at,rejection_reason,'POST-' || (100000 + id) AS post_code FROM content_jobs WHERE id = %s",
             (job_id,),
         ).fetchone()
     if not job or (job["owner_id"] != user["id"] and user["role"] not in MANAGER_ROLES):
@@ -535,14 +536,13 @@ async def create_job(
     background.add_task(run_agent, pool, job["id"])
     return {"id": job["id"]}
 
-
 @app.get("/api/jobs")
 def list_jobs(user=Depends(current_user)):
     with pool.connection() as conn:
         rows = conn.execute(
             """
-            SELECT j.id, j.status, j.seo_title, left(j.instruction, 100) AS instruction, j.created_at,
-                   j.scheduled_at, j.scheduled_platform,
+            SELECT j.id, 'POST-' || (100000 + j.id) AS post_code, j.status, j.seo_title,
+                   left(j.instruction, 100) AS instruction, j.created_at, j.scheduled_at, j.scheduled_platform,
                    (SELECT a.id FROM assets a WHERE a.job_id = j.id AND a.kind = 'image'
                     ORDER BY a.id LIMIT 1) AS thumb,
                    (SELECT COUNT(*) FROM assets a WHERE a.job_id = j.id AND a.kind = 'image') AS images,
@@ -557,10 +557,32 @@ def list_jobs(user=Depends(current_user)):
             """,
             (user["id"],),
         ).fetchall()
-        bad = _missing_jobs(conn, [r["id"] for r in rows])
-    for r in rows:
-        r["missing_files"] = r["id"] in bad
     return rows
+# @app.get("/api/jobs")
+# def list_jobs(user=Depends(current_user)):
+#     with pool.connection() as conn:
+#         rows = conn.execute(
+#             """
+#             SELECT j.id, j.status, j.seo_title, left(j.instruction, 100) AS instruction, j.created_at,
+#                    j.scheduled_at, j.scheduled_platform,
+#                    (SELECT a.id FROM assets a WHERE a.job_id = j.id AND a.kind = 'image'
+#                     ORDER BY a.id LIMIT 1) AS thumb,
+#                    (SELECT COUNT(*) FROM assets a WHERE a.job_id = j.id AND a.kind = 'image') AS images,
+#                    EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.kind = 'video') AS has_video,
+#                    COALESCE((SELECT s.output->>'aspect_ratio' FROM job_steps s
+#                              WHERE s.job_id = j.id AND s.tool_name = 'plan_content' AND s.status = 'done'
+#                              ORDER BY s.step_no DESC LIMIT 1), '') AS aspect
+#             FROM content_jobs j
+#             WHERE j.owner_id = %s
+#             ORDER BY j.created_at DESC
+#             LIMIT 200
+#             """,
+#             (user["id"],),
+#         ).fetchall()
+#         bad = _missing_jobs(conn, [r["id"] for r in rows])
+#     for r in rows:
+#         r["missing_files"] = r["id"] in bad
+#     return rows
 
 
 @app.get("/api/jobs/{job_id}")
@@ -609,54 +631,66 @@ def approvals(user=Depends(require_manager)):
         ).fetchall()
 
 
-@app.post("/api/jobs/{job_id}/approve")
-def approve_job(job_id: int, user=Depends(require_manager)):
+# @app.post("/api/jobs/{job_id}/approve")
+def approve_job(job_id: int, background: BackgroundTasks, user=Depends(require_manager)):
     job = get_job_or_404(job_id, user)
     if job["status"] != "pending_approval":
         raise HTTPException(409, "Only content that is waiting for approval can be approved.")
+    code = post_code(job_id)
     with pool.connection() as conn:
         conn.execute(
             "UPDATE content_jobs SET status='approved', approved_by_admin=%s, approved_at=NOW(), "
-            "rejection_reason=NULL, updated_at=NOW() WHERE id=%s",
-            (-user["id"], job_id),
-            # "UPDATE content_jobs SET status='approved', approved_by=%s, approved_at=NOW(), "
-            # "rejection_reason=NULL, updated_at=NOW() WHERE id=%s",
-            # (user["id"], job_id),
-        )
+            "rejection_reason=NULL, updated_at=NOW() WHERE id=%s", (-user["id"], job_id))
         audit(conn, user["id"], "job_approved", job_id)
-    return {"ok": True}
+        notify(conn, "user", job["owner_id"], "approved", "pending", job_id, f"POST ID: {code} is approved by Admin")
+    background.add_task(publish_job, pool, job_id)  # the agent posts it automatically
+    return {"ok": True, "post_code": code}
 
 
 @app.post("/api/jobs/{job_id}/reject")
 def reject_job(job_id: int, body: RejectIn, user=Depends(require_manager)):
     job = get_job_or_404(job_id, user)
     if job["status"] != "pending_approval":
-        raise HTTPException(409, "Only content that is waiting for approval can be rejected.")
+        raise HTTPException(409, "Only content that is waiting for approval can be revoked.")
     reason = body.reason.strip()[:500]
+    if len(reason) < 3:
+        raise HTTPException(400, "Please give a short reason so the user can fix it.")
+    code = post_code(job_id)
     with pool.connection() as conn:
         conn.execute(
             "UPDATE content_jobs SET status='rejected', rejection_reason=%s, scheduled_at=NULL, "
-            "scheduled_platform=NULL, updated_at=NOW() WHERE id=%s",
-            (reason or None, job_id),
-        )
+            "scheduled_platform=NULL, updated_at=NOW() WHERE id=%s", (reason, job_id))
         audit(conn, user["id"], "job_rejected", job_id, {"reason": reason})
-    return {"ok": True}
+        notify(conn, "user", job["owner_id"], "revoked", "pending", job_id,
+               f"POST ID: {code} was revoked by Admin. Reason: {reason}")
+    return {"ok": True, "post_code": code}
 
 
 @app.post("/api/jobs/{job_id}/submit")
-def submit_job(job_id: int, user=Depends(current_user)):
-    """Send a draft or rejected item back to the manager."""
+def submit_job(job_id: int, user=Depends(require_user)):
+    """The user pressed OK: send a draft (or a revoked item) to the admin."""
     job = get_job_or_404(job_id, user)
+    if job["owner_id"] != user["id"]:
+        raise HTTPException(403, "Only the author can send this for approval.")
     if job["status"] not in ("draft", "rejected"):
-        raise HTTPException(409, "Only drafts and rejected items can be sent for approval.")
+        raise HTTPException(409, "Only drafts and revoked items can be sent for approval.")
+    code = post_code(job_id)
     with pool.connection() as conn:
-        conn.execute(
-            "UPDATE content_jobs SET status='pending_approval', rejection_reason=NULL, updated_at=NOW() WHERE id=%s",
-            (job_id,),
-        )
-        audit(conn, user["id"], "job_resubmitted", job_id)
-    return {"ok": True}
+        conn.execute("UPDATE content_jobs SET status='pending_approval', rejection_reason=NULL, updated_at=NOW() WHERE id=%s", (job_id,))
+        audit(conn, user["id"], "job_submitted", job_id)
+        notify_admins(conn, "approval_request", "approvals", job_id,
+                      f"New content waiting for approval: POST ID {code} from {user['name']}")
+    return {"ok": True, "post_code": code}
 
+
+@app.post("/api/jobs/{job_id}/publish")
+def publish_now(job_id: int, background: BackgroundTasks, user=Depends(current_user)):
+    """Retry posting. Works only for content an admin has approved."""
+    job = get_job_or_404(job_id, user)
+    if job["status"] not in ("approved", "partly_failed"):
+        raise HTTPException(409, "Only approved content can be posted.")
+    background.add_task(publish_job, pool, job_id)
+    return {"ok": True}
 
 @app.put("/api/jobs/{job_id}/schedule")
 def schedule_job(job_id: int, body: ScheduleIn, user=Depends(current_user)):
@@ -1125,7 +1159,116 @@ def my_photo(user=Depends(current_user)):
 def user_photo(uid: int, user=Depends(current_user)):
     return _photo_response(uid)
 
+# ---------------- Social connections (one set per user) ----------------
+class ConnectIn(BaseModel):
+    account_name: str
 
+
+@app.get("/api/connections")
+def my_connections(user=Depends(require_user)):
+    with pool.connection() as conn:
+        rows = conn.execute(
+            "SELECT platform, account_name, mode, connected_at FROM platform_connections "
+            "WHERE user_id=%s ORDER BY platform", (user["id"],)).fetchall()
+    return {"connections": rows, "mode": publish_mode()}
+
+
+@app.put("/api/connections/{platform}")
+def connect_platform(platform: str, body: ConnectIn, user=Depends(require_user)):
+    if platform not in PLATFORMS:
+        raise HTTPException(400, "Unknown platform.")
+    if publish_mode() == "live":
+        raise HTTPException(409, "Real sign-in for this platform is not set up yet. It needs a developer app.")
+    name = body.account_name.strip()
+    if not re.fullmatch(r"[\w.@ -]{2,120}", name):
+        raise HTTPException(400, "Enter your account or page name (2 to 120 characters: letters, numbers, . _ - @).")
+    with pool.connection() as conn:
+        conn.execute(
+            "INSERT INTO platform_connections (user_id, platform, account_name, mode) VALUES (%s,%s,%s,'test') "
+            "ON CONFLICT (user_id, platform) DO UPDATE SET account_name=EXCLUDED.account_name, connected_at=NOW()",
+            (user["id"], platform, name))
+        audit(conn, user["id"], "platform_connected", None, {"platform": platform})
+    return {"ok": True}
+
+
+@app.delete("/api/connections/{platform}")
+def disconnect_platform(platform: str, user=Depends(require_user)):
+    with pool.connection() as conn:
+        conn.execute("DELETE FROM platform_connections WHERE user_id=%s AND platform=%s", (user["id"], platform))
+        audit(conn, user["id"], "platform_disconnected", None, {"platform": platform})
+    return {"ok": True}
+
+
+# ---------------- Pending Actions (user) and Approval Workflows (admin) ----------------
+@app.get("/api/pending-actions")
+def pending_actions(user=Depends(require_user)):
+    with pool.connection() as conn:
+        jobs = conn.execute(
+            """
+            SELECT j.id, 'POST-' || (100000 + j.id) AS post_code, COALESCE(j.seo_title, left(j.instruction, 80)) AS title,
+                   j.status, j.updated_at, j.approved_at, j.rejection_reason,
+                   COALESCE((SELECT MAX(a.created_at) FROM audit_log a WHERE a.job_id = j.id
+                             AND a.action IN ('job_submitted','job_resubmitted')), j.created_at) AS submitted_at
+            FROM content_jobs j
+            WHERE j.owner_id = %s AND j.status IN ('pending_approval','approved','rejected','publishing','published','partly_failed')
+            ORDER BY j.updated_at DESC LIMIT 50
+            """, (user["id"],)).fetchall()
+        ids = [j["id"] for j in jobs]
+        posts = conn.execute(
+            "SELECT job_id, platform, status, error FROM platform_posts WHERE job_id = ANY(%s)", (ids,)
+        ).fetchall() if ids else []
+        have = conn.execute("SELECT COUNT(*) AS n FROM platform_connections WHERE user_id=%s", (user["id"],)).fetchone()["n"]
+    by_job: dict = {}
+    for p in posts:
+        by_job.setdefault(p["job_id"], []).append(p)
+    return {"mode": publish_mode(), "connected": have,
+            "items": [{**j, "platforms": by_job.get(j["id"], [])} for j in jobs]}
+
+
+@app.get("/api/admin/approvals")
+def admin_approvals(status: str = "pending", user_id: int | None = None, date_from: str | None = None,
+                    date_to: str | None = None, q: str | None = None, user=Depends(require_super)):
+    groups = {"pending": ["pending_approval"],
+              "approved": ["approved", "publishing", "published", "partly_failed"],
+              "revoked": ["rejected"]}
+    groups["all"] = groups["pending"] + groups["approved"] + groups["revoked"]
+    if status not in groups:
+        raise HTTPException(400, "Unknown status filter.")
+
+    def day(s):
+        if not s:
+            return None
+        try:
+            return datetime.strptime(s, "%Y-%m-%d").date()
+        except ValueError:
+            raise HTTPException(400, "Dates must look like 2026-11-30.")
+
+    params = {"st": groups[status], "uid": user_id, "df": day(date_from), "dt": day(date_to),
+              "q": f"%{q.strip()}%" if q and q.strip() else None}
+    with pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM (
+              SELECT j.id, 'POST-' || (100000 + j.id) AS post_code, COALESCE(j.seo_title, left(j.instruction, 80)) AS title,
+                     j.status, j.owner_id, u.name AS owner, u.email AS owner_email, j.rejection_reason,
+                     COALESCE((SELECT MAX(a.created_at) FROM audit_log a WHERE a.job_id = j.id
+                               AND a.action IN ('job_submitted','job_resubmitted')), j.created_at) AS submitted_at,
+                     (SELECT a.id FROM assets a WHERE a.job_id = j.id AND a.kind = 'image' ORDER BY a.id LIMIT 1) AS thumb,
+                     EXISTS (SELECT 1 FROM assets a WHERE a.job_id = j.id AND a.kind = 'video') AS has_video
+              FROM content_jobs j JOIN users u ON u.id = j.owner_id
+              WHERE j.status = ANY(%(st)s)
+                AND (%(uid)s::bigint IS NULL OR j.owner_id = %(uid)s::bigint)
+                AND (%(q)s::text IS NULL OR j.seo_title ILIKE %(q)s OR j.instruction ILIKE %(q)s)
+            ) t
+            WHERE (%(df)s::date IS NULL OR t.submitted_at::date >= %(df)s::date)
+              AND (%(dt)s::date IS NULL OR t.submitted_at::date <= %(dt)s::date)
+            ORDER BY t.submitted_at DESC LIMIT 200
+            """, params).fetchall()
+        c = conn.execute(
+            "SELECT COALESCE(SUM((status = 'pending_approval')::int),0) AS pending, "
+            "COALESCE(SUM((status IN ('approved','publishing','published','partly_failed'))::int),0) AS approved, "
+            "COALESCE(SUM((status = 'rejected')::int),0) AS revoked FROM content_jobs").fetchone()
+    return {"items": rows, "counts": {k: int(v) for k, v in c.items()}}
 # ---------------- Audit log ----------------
 @app.get("/api/audit")
 def audit_logs(user=Depends(require_manager)):
@@ -1141,48 +1284,87 @@ def audit_logs(user=Depends(require_manager)):
         ).fetchall()
 
 
-# ---------------- Notifications (the bell) ----------------
+# # ---------------- Notifications (the bell) ----------------
+# @app.get("/api/notifications")
+# def notifications(user=Depends(current_user)):
+#     with pool.connection() as conn:
+#         mine = _user_settings(conn, user["id"])
+#         if (mine.get("notifications") or {}).get("in_app") is False:
+#             return {"items": [], "unread": 0, "muted": True}
+#         items = []
+#         if user["role"] in MANAGER_ROLES:
+#             for r in conn.execute(
+#                 "SELECT j.id, COALESCE(j.seo_title, left(j.instruction, 60)) AS title, j.updated_at AS at, u.name AS owner "
+#                 "FROM content_jobs j JOIN users u ON u.id = j.owner_id "
+#                 "WHERE j.status = 'pending_approval' ORDER BY j.updated_at DESC LIMIT 10"
+#             ).fetchall():
+#                 items.append({"id": f"a{r['id']}", "kind": "approval", "title": r["title"], "at": r["at"],
+#                               "text": f"{r['owner']}'s content is waiting for your approval", "href": "/app/admin/review"})
+#         words = {"approved": "was approved", "rejected": "was rejected", "failed": "could not be finished"}
+#         for r in conn.execute(
+#             "SELECT id, status, COALESCE(seo_title, left(instruction, 60)) AS title, updated_at AS at "
+#             "FROM content_jobs WHERE owner_id=%s AND status IN ('approved','rejected','failed') "
+#             "AND updated_at > NOW() - INTERVAL '7 days' ORDER BY updated_at DESC LIMIT 10",
+#             (user["id"],),
+#         ).fetchall():
+#             items.append({"id": f"s{r['id']}", "kind": r["status"], "title": r["title"], "at": r["at"],
+#                           "text": f"Your content {words[r['status']]}", "href": "/app/content"})
+#     items.sort(key=lambda i: i["at"], reverse=True)
+#     seen = mine.get("notif_seen_at")
+#     seen_dt = datetime.fromisoformat(seen) if seen else None
+#     unread = sum(1 for i in items if seen_dt is None or i["at"] > seen_dt)
+#     for i in items:
+#         i["at"] = i["at"].isoformat()
+#     return {"items": items[:15], "unread": unread, "muted": False}
+
+
+# @app.post("/api/notifications/seen")
+# def notifications_seen(user=Depends(current_user)):
+#     with pool.connection() as conn:
+#         s = _user_settings(conn, user["id"])
+#         s["notif_seen_at"] = datetime.now(timezone.utc).isoformat()
+#         _save_user_settings(conn, user["id"], s)
+#     return {"ok": True}
+# ---------------- Notifications (the bell and the red dots) ----------------
+TAB_HREF = {"user": {"pending": "/app/pending"}, "admin": {"approvals": "/admin/approvals"}}
+
+
+def _recipient(user: dict):
+    return ("admin", -user["id"]) if user["kind"] == "admin" else ("user", user["id"])
+
+
 @app.get("/api/notifications")
 def notifications(user=Depends(current_user)):
+    kind, rid = _recipient(user)
     with pool.connection() as conn:
-        mine = _user_settings(conn, user["id"])
-        if (mine.get("notifications") or {}).get("in_app") is False:
-            return {"items": [], "unread": 0, "muted": True}
-        items = []
-        if user["role"] in MANAGER_ROLES:
-            for r in conn.execute(
-                "SELECT j.id, COALESCE(j.seo_title, left(j.instruction, 60)) AS title, j.updated_at AS at, u.name AS owner "
-                "FROM content_jobs j JOIN users u ON u.id = j.owner_id "
-                "WHERE j.status = 'pending_approval' ORDER BY j.updated_at DESC LIMIT 10"
-            ).fetchall():
-                items.append({"id": f"a{r['id']}", "kind": "approval", "title": r["title"], "at": r["at"],
-                              "text": f"{r['owner']}'s content is waiting for your approval", "href": "/app/admin/review"})
-        words = {"approved": "was approved", "rejected": "was rejected", "failed": "could not be finished"}
-        for r in conn.execute(
-            "SELECT id, status, COALESCE(seo_title, left(instruction, 60)) AS title, updated_at AS at "
-            "FROM content_jobs WHERE owner_id=%s AND status IN ('approved','rejected','failed') "
-            "AND updated_at > NOW() - INTERVAL '7 days' ORDER BY updated_at DESC LIMIT 10",
-            (user["id"],),
-        ).fetchall():
-            items.append({"id": f"s{r['id']}", "kind": r["status"], "title": r["title"], "at": r["at"],
-                          "text": f"Your content {words[r['status']]}", "href": "/app/content"})
-    items.sort(key=lambda i: i["at"], reverse=True)
-    seen = mine.get("notif_seen_at")
-    seen_dt = datetime.fromisoformat(seen) if seen else None
-    unread = sum(1 for i in items if seen_dt is None or i["at"] > seen_dt)
-    for i in items:
-        i["at"] = i["at"].isoformat()
-    return {"items": items[:15], "unread": unread, "muted": False}
+        if (_user_settings(conn, user["id"]).get("notifications") or {}).get("in_app") is False:
+            return {"items": [], "unread": 0, "by_tab": {}, "muted": True}
+        rows = conn.execute(
+            "SELECT id, kind, tab, text, created_at, read_at FROM notifications "
+            "WHERE recipient_kind=%s AND recipient_id=%s ORDER BY created_at DESC LIMIT 20", (kind, rid)).fetchall()
+        tabs = conn.execute(
+            "SELECT tab, COUNT(*) AS n FROM notifications WHERE recipient_kind=%s AND recipient_id=%s "
+            "AND read_at IS NULL GROUP BY tab", (kind, rid)).fetchall()
+    home = "/admin/dashboard" if kind == "admin" else "/app/dashboard"
+    items = [{"id": r["id"], "kind": r["kind"], "tab": r["tab"], "text": r["text"], "at": r["created_at"].isoformat(),
+              "read": r["read_at"] is not None, "href": TAB_HREF[kind].get(r["tab"], home)} for r in rows]
+    by_tab = {t["tab"]: t["n"] for t in tabs}
+    return {"items": items, "unread": sum(by_tab.values()), "by_tab": by_tab, "muted": False}
 
 
-@app.post("/api/notifications/seen")
-def notifications_seen(user=Depends(current_user)):
+@app.post("/api/notifications/read")
+def notifications_read(body: dict, user=Depends(current_user)):
+    """Marks notifications as read: one (id), one tab (tab), or everything."""
+    kind, rid = _recipient(user)
+    base = "UPDATE notifications SET read_at = NOW() WHERE recipient_kind=%s AND recipient_id=%s AND read_at IS NULL"
     with pool.connection() as conn:
-        s = _user_settings(conn, user["id"])
-        s["notif_seen_at"] = datetime.now(timezone.utc).isoformat()
-        _save_user_settings(conn, user["id"], s)
+        if body.get("id") is not None:
+            conn.execute(base + " AND id=%s", (kind, rid, int(body["id"])))
+        elif body.get("tab"):
+            conn.execute(base + " AND tab=%s", (kind, rid, str(body["tab"])))
+        else:
+            conn.execute(base, (kind, rid))
     return {"ok": True}
-
 
 # ---------------- Super admin overview ----------------
 def _month_bounds(month: str | None):

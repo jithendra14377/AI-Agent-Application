@@ -137,7 +137,7 @@ export default function PendingActions() {
                       className={`flex items-center gap-2 rounded-lg border px-2 py-1 text-xs ${
                         state === "ok" ? "border-emerald-400/40 bg-emerald-500/10" : state === "bad" ? "border-red-400/40 bg-red-500/10" : "border-violet-400/20 bg-white/5 opacity-60"}`}>
                       <BrandTile brand={p} size={20} />
-                      {NAME[p]} · {state === "ok" ? (r.status === "simulated" ? "posted (test)" : "posted") : state === "bad" ? "failed" : r?.error && r.error !== "Not connected" ? "skipped" : "not connected"}
+                      {NAME[p]} · {state === "ok" ? (r.status === "simulated" ? "posted (test)" : r.error ? "posted (slideshow Short)" : "posted") : state === "bad" ? "failed" : r?.error && r.error !== "Not connected" ? "skipped" : "not connected"}
                     </span>
                   );
                 })}

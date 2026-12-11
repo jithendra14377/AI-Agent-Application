@@ -53,6 +53,11 @@
 #                "instagram_basic,instagram_content_publish")
 # GOOGLE_SCOPES = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly"
 # LINKEDIN_SCOPES = "openid profile w_member_social"
+# LINKEDIN_ORG_SCOPES = "rw_organization_admin w_organization_social"  # Company Page posting (Community Management API)
+
+
+# def linkedin_as_page() -> bool:
+#     return env("LINKEDIN_POST_AS").lower() == "organization"
 # X_SCOPES = "tweet.read tweet.write users.read media.write offline.access"
 
 
@@ -145,7 +150,7 @@
 #         return f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(q)}"
 #     if platform == "linkedin":
 #         q = {"client_id": env("LINKEDIN_CLIENT_ID"), "redirect_uri": ru, "state": state, "response_type": "code",
-#              "scope": LINKEDIN_SCOPES}
+#              "scope": LINKEDIN_ORG_SCOPES if linkedin_as_page() else LINKEDIN_SCOPES}
 #         return f"https://www.linkedin.com/oauth/v2/authorization?{urlencode(q, quote_via=quote)}"
 #     if platform == "x":
 #         q = {"client_id": env("X_CLIENT_ID"), "redirect_uri": ru, "state": state, "response_type": "code",
@@ -205,8 +210,27 @@
 #             t = check(h.post("https://www.linkedin.com/oauth/v2/accessToken", data={
 #                 "grant_type": "authorization_code", "code": code, "redirect_uri": ru,
 #                 "client_id": env("LINKEDIN_CLIENT_ID"), "client_secret": env("LINKEDIN_CLIENT_SECRET")})).json()
-#             me = check(h.get("https://api.linkedin.com/v2/userinfo",
-#                              headers={"Authorization": f"Bearer {t['access_token']}"})).json()
+#             auth = {"Authorization": f"Bearer {t['access_token']}"}
+#             if linkedin_as_page():  # post as a Company Page the member is an ADMINISTRATOR of
+#                 hdr = {**auth, "LinkedIn-Version": env("LINKEDIN_VERSION", "202611"), "X-Restli-Protocol-Version": "2.0.0"}
+#                 acls = check(h.get("https://api.linkedin.com/rest/organizationAcls", headers=hdr, params={
+#                     "q": "roleAssignee", "role": "ADMINISTRATOR", "state": "APPROVED"})).json().get("elements", [])
+#                 orgs = [a.get("organizationTarget") or a.get("organization") for a in acls]
+#                 orgs = [o for o in orgs if o]
+#                 want = env("LINKEDIN_ORG_ID")
+#                 if want:
+#                     orgs = [o for o in orgs if o.endswith(":" + want)]
+#                 if not orgs:
+#                     raise RuntimeError("No LinkedIn Company Page found where you are a Super admin"
+#                                        + (f" with id {want}" if want else "") + ".")
+#                 org = orgs[0]
+#                 name = "LinkedIn Company Page"
+#                 r = h.get(f"https://api.linkedin.com/rest/organizations/{org.rsplit(':', 1)[1]}", headers=hdr)
+#                 if r.status_code < 400:
+#                     name = r.json().get("localizedName") or name
+#                 return {"account_name": name, "external_id": org, "token": t["access_token"],
+#                         "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))}
+#             me = check(h.get("https://api.linkedin.com/v2/userinfo", headers=auth)).json()
 #             return {"account_name": me.get("name") or "LinkedIn member", "external_id": me["sub"],
 #                     "token": t["access_token"], "refresh": t.get("refresh_token"),
 #                     "expires_at": _expires(t.get("expires_in"))}
@@ -333,7 +357,6 @@
 
 #     return r
  
-
 """Real "Connect" for social platforms, using each platform's own sign-in page (OAuth).
 The user signs in on Facebook / Google / LinkedIn / X itself. We only receive a token, never a password.
 Tokens are encrypted with TOKEN_KEY before they are saved in platform_connections."""
@@ -347,36 +370,36 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode
-
+ 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import FileResponse, RedirectResponse, Response
-
+ 
 STORAGE_DIR = Path(__file__).resolve().parent / "storage"
 HTTP_TIMEOUT = 60
-
-
+ 
+ 
 def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
-
-
+ 
+ 
 def graph_version() -> str:
     return env("META_GRAPH_VERSION", "v25.0")
-
-
+ 
+ 
 def public_base() -> str:
     return env("PUBLIC_BASE_URL").rstrip("/")
-
-
+ 
+ 
 def frontend_url() -> str:
     return env("FRONTEND_URL", "http://localhost:3000").rstrip("/")
-
-
+ 
+ 
 def redirect_uri(platform: str) -> str:
     return f"{public_base()}/api/oauth/{platform}/callback"
-
-
+ 
+ 
 # ---------------- which platforms are set up in .env ----------------
 CREDS = {
     "facebook": ("META_APP_ID", "META_APP_SECRET"),
@@ -390,32 +413,32 @@ META_SCOPES = ("pages_show_list,pages_read_engagement,pages_manage_posts,busines
 GOOGLE_SCOPES = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly"
 LINKEDIN_SCOPES = "openid profile w_member_social"
 LINKEDIN_ORG_SCOPES = "rw_organization_admin w_organization_social"  # Company Page posting (Community Management API)
-
-
+ 
+ 
 def linkedin_as_page() -> bool:
     return env("LINKEDIN_POST_AS").lower() == "organization"
 X_SCOPES = "tweet.read tweet.write users.read media.write offline.access"
-
-
+ 
+ 
 def oauth_ready() -> list[str]:
     """Platforms whose developer app keys are in .env (plus the shared settings every platform needs)."""
     if not (public_base() and env("TOKEN_KEY")):
         return []
     return [p for p, (a, b) in CREDS.items() if env(a) and env(b)]
-
-
+ 
+ 
 # ---------------- token encryption ----------------
 def _fernet() -> Fernet:
     key = env("TOKEN_KEY")
     if not key:
         raise RuntimeError("TOKEN_KEY is missing in .env.")
     return Fernet(key.encode())
-
-
+ 
+ 
 def encrypt(value: str | None) -> str | None:
     return _fernet().encrypt(value.encode()).decode() if value else None
-
-
+ 
+ 
 def decrypt(value: str | None) -> str | None:
     if not value:
         return None
@@ -423,21 +446,21 @@ def decrypt(value: str | None) -> str | None:
         return _fernet().decrypt(value.encode()).decode()
     except InvalidToken:
         raise RuntimeError("Saved sign-in can't be read (TOKEN_KEY changed?). Disconnect and connect again.")
-
-
+ 
+ 
 # ---------------- signed public links (Instagram downloads the media from our server) ----------------
 def _media_sig(asset_id: int, exp: int) -> str:
     key = env("JWT_SECRET").encode()
     return hmac.new(key, f"media:{asset_id}:{exp}".encode(), hashlib.sha256).hexdigest()[:40]
-
-
+ 
+ 
 def public_media_url(asset_id: int, minutes: int = 60) -> str:
     if not public_base():
         raise RuntimeError("PUBLIC_BASE_URL is missing in .env. Instagram must download the media from a public https address.")
     exp = int(time.time()) + minutes * 60
     return f"{public_base()}/api/public/media/{asset_id}?e={exp}&s={_media_sig(asset_id, exp)}"
-
-
+ 
+ 
 # ---------------- small HTTP helper that turns platform errors into readable text ----------------
 def platform_error(r: httpx.Response) -> str:
     try:
@@ -456,21 +479,21 @@ def platform_error(r: httpx.Response) -> str:
         if e:
             return str(e)[:300]
     return f"HTTP {r.status_code}: {str(j)[:200]}"
-
-
+ 
+ 
 def check(r: httpx.Response) -> httpx.Response:
     if r.status_code >= 400:
         raise RuntimeError(platform_error(r))
     return r
-
-
+ 
+ 
 # ---------------- per-platform sign-in ----------------
 def _pkce() -> tuple[str, str]:
     verifier = secrets.token_urlsafe(64)[:96]
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     return verifier, challenge
-
-
+ 
+ 
 def auth_url(platform: str, state: str, challenge: str | None) -> str:
     ru = redirect_uri(platform)
     if platform in ("facebook", "instagram"):
@@ -493,15 +516,16 @@ def auth_url(platform: str, state: str, challenge: str | None) -> str:
              "scope": X_SCOPES, "code_challenge": challenge, "code_challenge_method": "S256"}
         return f"https://x.com/i/oauth2/authorize?{urlencode(q, quote_via=quote)}"
     raise HTTPException(400, "This platform can't be connected.")
-
-
+ 
+ 
 def _expires(seconds) -> datetime | None:
     return datetime.now(timezone.utc) + timedelta(seconds=int(seconds)) if seconds else None
-
-
-def finish_sign_in(platform: str, code: str, verifier: str | None) -> dict:
-    """Swap the one-time code for tokens and find the account to post to.
-    Returns {account_name, external_id, token, refresh, expires_at}."""
+ 
+ 
+def finish_sign_in(platform: str, code: str, verifier: str | None) -> list[dict]:
+    """Swap the one-time code for tokens and find EVERY account this sign-in can post to
+    (all Facebook Pages, all linked Instagram accounts, all LinkedIn Company Pages, the chosen YouTube channel).
+    Returns a list of {account_name, external_id, token, refresh, expires_at}."""
     ru = redirect_uri(platform)
     with httpx.Client(timeout=HTTP_TIMEOUT) as h:
         if platform in ("facebook", "instagram"):
@@ -520,17 +544,16 @@ def finish_sign_in(platform: str, code: str, verifier: str | None) -> dict:
                 raise RuntimeError("No Facebook Page found. Create a Facebook Page (you must be its admin) "
                                    "and tick it when Facebook asks which Pages to share.")
             if platform == "facebook":
-                p = pages[0]
-                return {"account_name": p["name"], "external_id": p["id"], "token": p["access_token"],
-                        "refresh": None, "expires_at": None}
-            for p in pages:
-                ig = p.get("instagram_business_account")
-                if ig:
-                    return {"account_name": "@" + (ig.get("username") or ig["id"]), "external_id": ig["id"],
-                            "token": p["access_token"], "refresh": None, "expires_at": None}
+                return [{"account_name": p["name"], "external_id": p["id"], "token": p["access_token"],
+                         "refresh": None, "expires_at": None} for p in pages]
+            igs = [{"account_name": "@" + (p["instagram_business_account"].get("username") or p["instagram_business_account"]["id"]),
+                    "external_id": p["instagram_business_account"]["id"], "token": p["access_token"],
+                    "refresh": None, "expires_at": None} for p in pages if p.get("instagram_business_account")]
+            if igs:
+                return igs
             raise RuntimeError("No Instagram professional account is linked to your Facebook Pages. "
                                "In the Instagram app switch to a Business or Creator account and link it to your Page.")
-
+ 
         if platform == "youtube":
             t = check(h.post("https://oauth2.googleapis.com/token", data={
                 "code": code, "client_id": env("GOOGLE_CLIENT_ID"), "client_secret": env("GOOGLE_CLIENT_SECRET"),
@@ -539,9 +562,9 @@ def finish_sign_in(platform: str, code: str, verifier: str | None) -> dict:
                              headers={"Authorization": f"Bearer {t['access_token']}"})).json().get("items", [])
             if not ch:
                 raise RuntimeError("This Google account has no YouTube channel. Open youtube.com, create a channel, then connect again.")
-            return {"account_name": ch[0]["snippet"]["title"], "external_id": ch[0]["id"], "token": t["access_token"],
-                    "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))}
-
+            return [{"account_name": c["snippet"]["title"], "external_id": c["id"], "token": t["access_token"],
+                     "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))} for c in ch[:1]]
+ 
         if platform == "linkedin":
             t = check(h.post("https://www.linkedin.com/oauth/v2/accessToken", data={
                 "grant_type": "authorization_code", "code": code, "redirect_uri": ru,
@@ -559,29 +582,31 @@ def finish_sign_in(platform: str, code: str, verifier: str | None) -> dict:
                 if not orgs:
                     raise RuntimeError("No LinkedIn Company Page found where you are a Super admin"
                                        + (f" with id {want}" if want else "") + ".")
-                org = orgs[0]
-                name = "LinkedIn Company Page"
-                r = h.get(f"https://api.linkedin.com/rest/organizations/{org.rsplit(':', 1)[1]}", headers=hdr)
-                if r.status_code < 400:
-                    name = r.json().get("localizedName") or name
-                return {"account_name": name, "external_id": org, "token": t["access_token"],
-                        "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))}
+                out = []
+                for org in dict.fromkeys(orgs):  # every Company Page you are a Super admin of
+                    name = "LinkedIn Company Page"
+                    r = h.get(f"https://api.linkedin.com/rest/organizations/{org.rsplit(':', 1)[1]}", headers=hdr)
+                    if r.status_code < 400:
+                        name = r.json().get("localizedName") or name
+                    out.append({"account_name": name, "external_id": org, "token": t["access_token"],
+                                "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))})
+                return out
             me = check(h.get("https://api.linkedin.com/v2/userinfo", headers=auth)).json()
-            return {"account_name": me.get("name") or "LinkedIn member", "external_id": me["sub"],
-                    "token": t["access_token"], "refresh": t.get("refresh_token"),
-                    "expires_at": _expires(t.get("expires_in"))}
-
+            return [{"account_name": me.get("name") or "LinkedIn member", "external_id": me["sub"],
+                     "token": t["access_token"], "refresh": t.get("refresh_token"),
+                     "expires_at": _expires(t.get("expires_in"))}]
+ 
         if platform == "x":
             t = check(h.post("https://api.x.com/2/oauth2/token", auth=(env("X_CLIENT_ID"), env("X_CLIENT_SECRET")), data={
                 "code": code, "grant_type": "authorization_code", "redirect_uri": ru,
                 "code_verifier": verifier, "client_id": env("X_CLIENT_ID")})).json()
             me = check(h.get("https://api.x.com/2/users/me",
                              headers={"Authorization": f"Bearer {t['access_token']}"})).json()["data"]
-            return {"account_name": "@" + me["username"], "external_id": me["id"], "token": t["access_token"],
-                    "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))}
+            return [{"account_name": "@" + me["username"], "external_id": me["id"], "token": t["access_token"],
+                     "refresh": t.get("refresh_token"), "expires_at": _expires(t.get("expires_in"))}]
     raise RuntimeError("This platform can't be connected.")
-
-
+ 
+ 
 # ---------------- a valid token for posting (refreshes YouTube and X automatically) ----------------
 def access_token(pool, acct: dict) -> str:
     token = decrypt(acct.get("token_enc"))
@@ -609,19 +634,17 @@ def access_token(pool, acct: dict) -> str:
             raise RuntimeError(f"Your {p} sign-in expired. Connect again.")
     new_refresh = t.get("refresh_token") or refresh  # X gives a new refresh token every time
     with pool.connection() as conn:
-        conn.execute("UPDATE platform_connections SET token_enc=%s, refresh_enc=%s, expires_at=%s "
-                     "WHERE user_id=%s AND platform=%s",
-                     (encrypt(t["access_token"]), encrypt(new_refresh), _expires(t.get("expires_in")),
-                      acct["user_id"], p))
+        conn.execute("UPDATE platform_connections SET token_enc=%s, refresh_enc=%s, expires_at=%s WHERE id=%s",
+                     (encrypt(t["access_token"]), encrypt(new_refresh), _expires(t.get("expires_in")), acct["id"]))
     return t["access_token"]
-
-
+ 
+ 
 # ---------------- routes ----------------
 def build_router(pool, require_user, audit) -> APIRouter:
     r = APIRouter()
-
+ 
     @r.get("/api/oauth/{platform}/start")
-    def oauth_start(platform: str, user=Depends(require_user)):
+    def oauth_start(platform: str, brand_id: int | None = None, user=Depends(require_user)):
         if platform == "tiktok":
             raise HTTPException(400, "TikTok is not available in India, so it can't be connected.")
         if platform not in CREDS:
@@ -633,43 +656,60 @@ def build_router(pool, require_user, audit) -> APIRouter:
         state = secrets.token_urlsafe(32)
         verifier, challenge = _pkce() if platform == "x" else (None, None)
         with pool.connection() as conn:
+            if brand_id and not conn.execute("SELECT 1 FROM brands WHERE id=%s AND user_id=%s",
+                                             (brand_id, user["id"])).fetchone():
+                brand_id = None
             conn.execute("DELETE FROM oauth_states WHERE created_at < NOW() - INTERVAL '15 minutes'")
-            conn.execute("INSERT INTO oauth_states (state, user_id, platform, verifier) VALUES (%s,%s,%s,%s)",
-                         (state, user["id"], platform, verifier))
+            conn.execute("INSERT INTO oauth_states (state, user_id, platform, verifier, brand_id) VALUES (%s,%s,%s,%s,%s)",
+                         (state, user["id"], platform, verifier, brand_id))
         return {"url": auth_url(platform, state, challenge)}
-
+ 
     @r.get("/api/oauth/{platform}/callback")
     def oauth_callback(platform: str, state: str = "", code: str = "", error: str = "",
                        error_description: str = ""):
         back = f"{frontend_url()}/app/integrations"
-
+ 
         def fail(msg: str):
             return RedirectResponse(f"{back}?{urlencode({'platform': platform, 'error': msg[:300]})}", status_code=303)
-
+ 
         with pool.connection() as conn:
             row = conn.execute(
                 "DELETE FROM oauth_states WHERE state=%s AND platform=%s AND created_at > NOW() - INTERVAL '15 minutes' "
-                "RETURNING user_id, verifier", (state, platform)).fetchone()
+                "RETURNING user_id, verifier, brand_id", (state, platform)).fetchone()
         if not row:
             return fail("The sign-in link expired or was already used. Press Connect again.")
         if error or not code:
             return fail(error_description or error or "Sign-in was cancelled.")
         try:
-            acc = finish_sign_in(platform, code, row["verifier"])
+            found = finish_sign_in(platform, code, row["verifier"])
         except Exception as e:
             return fail(str(e))
+        uid, brand = row["user_id"], row["brand_id"]
+        new = 0
         with pool.connection() as conn:
-            conn.execute(
-                "INSERT INTO platform_connections (user_id, platform, account_name, mode, token_enc, refresh_enc, "
-                "expires_at, external_id) VALUES (%s,%s,%s,'live',%s,%s,%s,%s) "
-                "ON CONFLICT (user_id, platform) DO UPDATE SET account_name=EXCLUDED.account_name, mode='live', "
-                "token_enc=EXCLUDED.token_enc, refresh_enc=EXCLUDED.refresh_enc, expires_at=EXCLUDED.expires_at, "
-                "external_id=EXCLUDED.external_id, connected_at=NOW()",
-                (row["user_id"], platform, acc["account_name"][:120], encrypt(acc["token"]), encrypt(acc["refresh"]),
-                 acc["expires_at"], acc["external_id"]))
-            audit(conn, row["user_id"], "platform_connected", None, {"platform": platform, "mode": "live"})
-        return RedirectResponse(f"{back}?{urlencode({'connected': platform})}", status_code=303)
-
+            for acc in found:
+                had = conn.execute("SELECT brand_id FROM platform_connections WHERE user_id=%s AND platform=%s "
+                                   "AND external_id=%s", (uid, platform, acc["external_id"])).fetchone()
+                # The business you pressed Connect for gets the account, if this sign-in found just one.
+                # With several (e.g. 3 Facebook Pages) you link each one to its business on the Integrations page.
+                # An account you had already linked keeps its business.
+                b = had["brand_id"] if had else (brand if len(found) == 1 else None)
+                conn.execute(
+                    "INSERT INTO platform_connections (user_id, platform, account_name, mode, token_enc, refresh_enc, "
+                    "expires_at, external_id, brand_id) VALUES (%s,%s,%s,'live',%s,%s,%s,%s,%s) "
+                    "ON CONFLICT (user_id, platform, external_id) DO UPDATE SET account_name=EXCLUDED.account_name, "
+                    "mode='live', token_enc=EXCLUDED.token_enc, refresh_enc=EXCLUDED.refresh_enc, "
+                    "expires_at=EXCLUDED.expires_at, brand_id=EXCLUDED.brand_id, connected_at=NOW()",
+                    (uid, platform, acc["account_name"][:120], encrypt(acc["token"]), encrypt(acc["refresh"]),
+                     acc["expires_at"], acc["external_id"], b))
+                new += 0 if had else 1
+            # A business with one account and the matching typed test account: drop the test one
+            conn.execute("DELETE FROM platform_connections WHERE user_id=%s AND platform=%s AND mode='test'",
+                         (uid, platform))
+            audit(conn, uid, "platform_connected", None, {"platform": platform, "mode": "live", "accounts": len(found)})
+        q = {"connected": platform, "found": len(found), "new": new}
+        return RedirectResponse(f"{back}?{urlencode(q)}", status_code=303)
+ 
     @r.get("/api/public/media/{asset_id}")
     def public_media(asset_id: int, e: int = 0, s: str = ""):
         """No login: Instagram's servers download the photo/video from here. The link is signed and expires."""
@@ -690,6 +730,6 @@ def build_router(pool, require_user, audit) -> APIRouter:
         buf = io.BytesIO()
         Image.open(path).convert("RGB").save(buf, "JPEG", quality=92)
         return Response(buf.getvalue(), media_type="image/jpeg")
-
+ 
     return r
  

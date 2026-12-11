@@ -19,6 +19,7 @@ from media import IMAGE_BY_ID, VIDEO_BY_ID, media_model_options
 from content_types import CONTENT_TYPES
 from publisher import notify, notify_admins, post_code, publish_job, publish_mode
 from social_oauth import build_router, oauth_ready
+import brands
 
 BASE_DIR = Path(__file__).resolve().parent
 STORAGE_DIR = BASE_DIR / "storage"
@@ -529,7 +530,10 @@ async def create_job(
     post_format: str = Form(""),
     image_model: str = Form("auto"),
     video_model: str = Form("auto"),
+    brand_id: str = Form("auto"),
     files: list[UploadFile] | None = File(default=None),
+    # video_model: str = Form("auto"),
+    # files: list[UploadFile] | None = File(default=None),
     user=Depends(require_user),
 ):
     if image_model != "auto" and image_model not in IMAGE_BY_ID:
@@ -575,6 +579,7 @@ async def create_job(
             (user["id"], instruction, content_type, model, prompt, post_format, image_model, video_model),
         ).fetchone()
         audit(conn, user["id"], "job_created", job["id"])
+        brands.apply_brand_choice(conn, job["id"], user["id"], brand_id)
 
     if uploads:
         folder = STORAGE_DIR / "uploads" / f"job_{job['id']}"
@@ -683,7 +688,7 @@ def approvals(user=Depends(require_manager)):
 class DecisionIn(BaseModel):
     message: str = ""   # Approve: optional note for the user
     reason: str = ""    # Revoke: why (required)
-
+    brand_ids: list[int] | None = None  # Approve: the business(es) the admin picked
 
 @app.post("/api/jobs/{job_id}/approve")
 def approve_job(job_id: int, background: BackgroundTasks, body: DecisionIn | None = None,
@@ -691,8 +696,19 @@ def approve_job(job_id: int, background: BackgroundTasks, body: DecisionIn | Non
     job = get_job_or_404(job_id, user)
     if job["status"] != "pending_approval":
         raise HTTPException(409, "Only content that is waiting for approval can be approved.")
+    # note = ((body.message or body.reason) if body else "").strip()[:500] or None
+    # code = post_code(job_id)
+    # text = f"POST ID: {code} is approved by Admin" + (f". Message from Admin: {note}" if note else "")
     note = ((body.message or body.reason) if body else "").strip()[:500] or None
     code = post_code(job_id)
+    if body and body.brand_ids:
+        with pool.connection() as conn:
+            brands.set_job_brands(conn, job_id, job["owner_id"], body.brand_ids, "admin")
+    else:
+        brands.refresh_auto(pool, job_id)
+    with pool.connection() as conn:
+        if brands.targets(conn, job_id)["needs_choice"]:
+            raise HTTPException(409, "Choose which business this post is for, then approve.")
     text = f"POST ID: {code} is approved by Admin" + (f". Message from Admin: {note}" if note else "")
     with pool.connection() as conn:
         conn.execute(
@@ -737,6 +753,7 @@ def submit_job(job_id: int, user=Depends(require_user)):
         audit(conn, user["id"], "job_submitted", job_id)
         notify_admins(conn, "approval_request", "approvals", job_id,
                       f"New content waiting for approval: POST ID {code} from {user['name']}")
+        brands.refresh_auto(pool, job_id)
     return {"ok": True, "post_code": code}
 
 
@@ -1216,44 +1233,44 @@ def my_photo(user=Depends(current_user)):
 def user_photo(uid: int, user=Depends(current_user)):
     return _photo_response(uid)
 
-# ---------------- Social connections (one set per user) ----------------
-class ConnectIn(BaseModel):
-    account_name: str
+# # ---------------- Social connections (one set per user) ----------------
+# class ConnectIn(BaseModel):
+#     account_name: str
 
 
-@app.get("/api/connections")
-def my_connections(user=Depends(require_user)):
-    with pool.connection() as conn:
-        rows = conn.execute(
-            "SELECT platform, account_name, mode, connected_at FROM platform_connections "
-            "WHERE user_id=%s ORDER BY platform", (user["id"],)).fetchall()
-    return {"connections": rows, "mode": publish_mode(), "oauth": oauth_ready()}
+# @app.get("/api/connections")
+# def my_connections(user=Depends(require_user)):
+#     with pool.connection() as conn:
+#         rows = conn.execute(
+#             "SELECT platform, account_name, mode, connected_at FROM platform_connections "
+#             "WHERE user_id=%s ORDER BY platform", (user["id"],)).fetchall()
+#     return {"connections": rows, "mode": publish_mode(), "oauth": oauth_ready()}
 
 
-@app.put("/api/connections/{platform}")
-def connect_platform(platform: str, body: ConnectIn, user=Depends(require_user)):
-    if platform not in PLATFORMS:
-        raise HTTPException(400, "Unknown platform.")
-    if publish_mode() == "live" or platform in oauth_ready():
-        raise HTTPException(409, "Use Connect to sign in on the platform's own page. Test connections are switched off.")
-    name = body.account_name.strip()
-    if not re.fullmatch(r"[\w.@ -]{2,120}", name):
-        raise HTTPException(400, "Enter your account or page name (2 to 120 characters: letters, numbers, . _ - @).")
-    with pool.connection() as conn:
-        conn.execute(
-            "INSERT INTO platform_connections (user_id, platform, account_name, mode) VALUES (%s,%s,%s,'test') "
-            "ON CONFLICT (user_id, platform) DO UPDATE SET account_name=EXCLUDED.account_name, connected_at=NOW()",
-            (user["id"], platform, name))
-        audit(conn, user["id"], "platform_connected", None, {"platform": platform})
-    return {"ok": True}
+# @app.put("/api/connections/{platform}")
+# def connect_platform(platform: str, body: ConnectIn, user=Depends(require_user)):
+#     if platform not in PLATFORMS:
+#         raise HTTPException(400, "Unknown platform.")
+#     if publish_mode() == "live" or platform in oauth_ready():
+#         raise HTTPException(409, "Use Connect to sign in on the platform's own page. Test connections are switched off.")
+#     name = body.account_name.strip()
+#     if not re.fullmatch(r"[\w.@ -]{2,120}", name):
+#         raise HTTPException(400, "Enter your account or page name (2 to 120 characters: letters, numbers, . _ - @).")
+#     with pool.connection() as conn:
+#         conn.execute(
+#             "INSERT INTO platform_connections (user_id, platform, account_name, mode) VALUES (%s,%s,%s,'test') "
+#             "ON CONFLICT (user_id, platform) DO UPDATE SET account_name=EXCLUDED.account_name, connected_at=NOW()",
+#             (user["id"], platform, name))
+#         audit(conn, user["id"], "platform_connected", None, {"platform": platform})
+#     return {"ok": True}
 
 
-@app.delete("/api/connections/{platform}")
-def disconnect_platform(platform: str, user=Depends(require_user)):
-    with pool.connection() as conn:
-        conn.execute("DELETE FROM platform_connections WHERE user_id=%s AND platform=%s", (user["id"], platform))
-        audit(conn, user["id"], "platform_disconnected", None, {"platform": platform})
-    return {"ok": True}
+# @app.delete("/api/connections/{platform}")
+# def disconnect_platform(platform: str, user=Depends(require_user)):
+#     with pool.connection() as conn:
+#         conn.execute("DELETE FROM platform_connections WHERE user_id=%s AND platform=%s", (user["id"], platform))
+#         audit(conn, user["id"], "platform_disconnected", None, {"platform": platform})
+#     return {"ok": True}
 
 
 # ---------------- Pending Actions (user) and Approval Workflows (admin) ----------------
@@ -1264,6 +1281,7 @@ def pending_actions(user=Depends(require_user)):
             """
             SELECT j.id, 'POST-' || (100000 + j.id) AS post_code, COALESCE(j.seo_title, left(j.instruction, 80)) AS title,
                    j.status, j.updated_at, j.approved_at, j.rejection_reason, j.admin_note,
+                    (SELECT string_agg(b.name, ', ' ORDER BY b.name) FROM brands b WHERE b.id = ANY(j.brand_ids)) AS business,
                    COALESCE((SELECT MAX(a.created_at) FROM audit_log a WHERE a.job_id = j.id
                              AND a.action IN ('job_submitted','job_resubmitted')), j.created_at) AS submitted_at
             FROM content_jobs j
@@ -1272,7 +1290,9 @@ def pending_actions(user=Depends(require_user)):
             """, (user["id"],)).fetchall()
         ids = [j["id"] for j in jobs]
         posts = conn.execute(
-            "SELECT job_id, platform, status, error FROM platform_posts WHERE job_id = ANY(%s)", (ids,)
+            "SELECT job_id, platform, status, error, account_name, brand_name, target FROM platform_posts "
+            "WHERE job_id = ANY(%s) ORDER BY id", (ids,)
+            # "SELECT job_id, platform, status, error FROM platform_posts WHERE job_id = ANY(%s)", (ids,)
         ).fetchall() if ids else []
         have = conn.execute("SELECT COUNT(*) AS n FROM platform_connections WHERE user_id=%s", (user["id"],)).fetchone()["n"]
     by_job: dict = {}
@@ -1606,3 +1626,4 @@ def cleanup_missing(user=Depends(current_user)):
 
 # ---------------- Real social sign-in (OAuth) and public media links for Instagram ----------------
 app.include_router(build_router(pool, require_user, audit))
+app.include_router(brands.build_router(pool, require_user, current_user, audit, publish_mode, oauth_ready, PLATFORMS))

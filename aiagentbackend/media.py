@@ -1,4 +1,3 @@
-
 # """Images and videos for SocialFlow AI.
  
 # What is in this file:
@@ -199,7 +198,7 @@
 #     {"id": "cloudflare:vidu-q3", "provider": "cloudflare", "model": "vidu/q3-pro", "clip": 16,
 #      "label": "Vidu Q3 Pro", "note": "Cloudflare · PAID, about $0.05 per second at 540p"},
 #     {"id": "slideshow", "provider": "slideshow", "model": "ffmpeg", "clip": 999,
-#      "label": "Slideshow", "note": "Free, made from the images on your PC. Not AI video."},
+#      "label": "Cloudflare images to video", "note": "Free · moving video made from Cloudflare FLUX pictures"},
 # ]
 # IMAGE_BY_ID = {m["id"]: m for m in IMAGE_MODELS}
 # VIDEO_BY_ID = {m["id"]: m for m in VIDEO_MODELS}
@@ -244,39 +243,29 @@
 #             "limits": {"images": MAX_IMAGES, "seconds": MAX_VIDEO_SECONDS}}
  
  
-# def _first(provider_pref, models):
-#     pref = provider_pref.lower().replace("hf", "huggingface")
-#     return sorted(models, key=lambda m: 0 if m["provider"] == pref or m["id"] == provider_pref else 1)
+# # Auto (recommended) = CLOUDFLARE ONLY, for images and for video. Other services are used only when
+# # you pick them yourself in Advanced options, and if that pick fails, Cloudflare takes over.
+# AUTO_IMAGE = ["cloudflare:flux-2-klein-4b", "cloudflare:flux-1-schnell", "cloudflare:flux-2-klein-9b",
+#               "cloudflare:phoenix-1.0"]
+# # Cloudflare's only AI video model (Vidu Q3) is PAID, so it is used only with CF_VIDEO_ENABLED=1.
+# # Otherwise Auto video = a moving video (slow zoom, scene by scene) built from Cloudflare FLUX pictures.
+# AUTO_VIDEO = ["cloudflare:vidu-q3", "slideshow"]
  
  
 # def image_chain(choice="auto"):
-#     """The chosen model first, then the backups. Only models whose keys are in .env."""
-#     auto = [IMAGE_BY_ID[i] for i in ("cloudflare:flux-2-klein-4b", "cloudflare:flux-1-schnell",
-#                                      "huggingface:flux-schnell", "pollinations:flux", "zhipu:cogview-3-flash")]
-#     pref = env("IMAGE_PROVIDER", "cloudflare")
-#     auto = _first(pref.replace("_only", ""), auto)
-#     if pref.endswith("_only"):
-#         auto = [m for m in auto if m["provider"] == pref[:-5].replace("hf", "huggingface")]
+#     """The chosen model first, then the Cloudflare models as backups. Only models whose keys are in .env."""
 #     chain = []
 #     if choice and choice != "auto" and choice in IMAGE_BY_ID:
 #         chain.append(IMAGE_BY_ID[choice])
-#         if env("MEDIA_STRICT") == "1":
-#             return [m for m in chain if _ready(m)]
-#     chain += [m for m in auto if m not in chain]
+#     chain += [IMAGE_BY_ID[i] for i in AUTO_IMAGE if IMAGE_BY_ID[i] not in chain]
 #     return [m for m in chain if _ready(m)]
  
  
 # def video_chain(choice="auto"):
-#     auto = [VIDEO_BY_ID[i] for i in ("huggingface:wan-2.2", "zhipu:cogvideox-flash", "cloudflare:vidu-q3")]
-#     auto = _first(env("VIDEO_PROVIDER", "huggingface"), auto)
 #     chain = []
 #     if choice and choice != "auto" and choice in VIDEO_BY_ID:
 #         chain.append(VIDEO_BY_ID[choice])
-#         if env("MEDIA_STRICT") == "1":
-#             return [m for m in chain if _ready(m)]
-#     chain += [m for m in auto if m not in chain]
-#     if env("VIDEO_SLIDESHOW_FALLBACK") == "1" and VIDEO_BY_ID["slideshow"] not in chain:
-#         chain.append(VIDEO_BY_ID["slideshow"])
+#     chain += [VIDEO_BY_ID[i] for i in AUTO_VIDEO if VIDEO_BY_ID[i] not in chain]
 #     return [m for m in chain if _ready(m)]
  
  
@@ -674,9 +663,19 @@
 #         tmp = Path(tempfile.mkdtemp(prefix="clips_", dir=folder))
 #         try:
 #             if m["provider"] == "slideshow":
-#                 if not image_paths:
-#                     raise MediaError("a slideshow needs pictures and this post has none")
-#                 clips = slideshow_clips(list(image_paths), list(captions), seconds, aspect, tmp)
+#                 frames, caps = list(image_paths), list(captions)
+#                 if len(frames) < 2:
+#                     # Not enough post pictures (for example a video-only reel): draw one scene per shot with
+#                     # Cloudflare. These frames are only used inside the video, not added as post pictures.
+#                     want = max(2, min(6, math.ceil(seconds / 4)))
+#                     frames, caps = frames[:1], caps[:1]
+#                     for k in range(want - len(frames)):
+#                         jpg, _ = make_image(shots[k % len(shots)], "1:1" if aspect == "1:1" else ("16:9" if aspect == "16:9" else "4:5"))
+#                         f = tmp / f"frame_{k + 1}.jpg"
+#                         f.write_bytes(jpg)
+#                         frames.append(f)
+#                         caps.append("")
+#                 clips = slideshow_clips(frames, caps, seconds, aspect, tmp)
 #             else:
 #                 clips, have, i = [], 0.0, 0
 #                 max_clips = min(12, int(math.ceil(seconds / max(2, m["clip"] - 1))) + 2)
@@ -711,7 +710,8 @@
 # def clip_length(choice="auto"):
 #     chain = video_chain(choice)
 #     return chain[0]["clip"] if chain else 5
- 
+
+
 
 """Images and videos for SocialFlow AI.
  
@@ -766,10 +766,12 @@ WORDS = {"a": 1, "an": 1, "one": 1, "single": 1, "two": 2, "couple": 2, "pair": 
          "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "fifteen": 15,
          "twenty": 20, "thirty": 30, "forty": 40, "fortyfive": 45, "sixty": 60, "half": 0.5}
 NUM = r"(\d{1,3}(?:\.\d+)?|a|an|one|single|two|couple|pair|three|few|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|sixty)"
-IMG = r"(?:images?|imgs?|pics?|pictures?|photos?|photographs?|posters?|slides?|creatives?|banners?|illustrations?)"
-VID = r"(?:videos?|reels?|shorts|youtube\s+short|clips?|animations?)"
+# short forms and common typos count too: img, imgs, imge, imgae, pic, pix, pics, photo ...
+IMG = r"(?:images?|imgs?|imges?|imgaes?|imags?|imaes?|immages?|imagez|pics?|pix|pictures?|pictres?|photos?|fotos?|photographs?|posters?|slides?|creatives?|banners?|illustrations?)"
+# vid, vids, vdo, vdos, vedio, vidio ... all mean video
+VID = r"(?:videos?|vids?|vdos?|vedios?|vidios?|vidoes?|viedos?|reels?|shorts|youtube\s+short|clips?|animations?)"
 # up to 3 describing words between the number and "images", but never a word about time or video
-GAP = r"(?:(?!(?:s|sec|secs|seconds?|mins?|minutes?|videos?|reels?|clips?|and|with|or|of|to|for)\b)[a-z]+[\s-]+){0,3}"
+GAP = r"(?:(?!(?:s|sec|secs|seconds?|mins?|minutes?|videos?|vids?|vdos?|reels?|clips?|and|with|or|of|to|for)\b)[a-z]+[\s-]+){0,3}"
 SEC = r"(?:s|sec|secs|second|seconds)"
 MIN = r"(?:m|min|mins|minute|minutes)"
  
@@ -782,12 +784,12 @@ def _num(tok):
         return float(WORDS.get(tok, 0))
  
  
-FORMAT_DEFAULTS = {          # (images, video, shape) when the prompt does not say
-    "post": (3, False, "1:1"),
-    "image": (1, False, "1:1"),
-    "carousel": (5, False, "1:1"),
-    "video": (0, True, "1:1"),
-    "reel": (0, True, "9:16"),
+FORMAT_DEFAULTS = {          # (images, video, shape) when the prompt does not say. Video length: DEFAULT_VIDEO_SECONDS (10)
+    "post": (None, True, "1:1"),      # None = DEFAULT_IMAGES (3)  -> 3 images + a 10 second video
+    "image": (None, False, "1:1"),    # 3 images, no video
+    "carousel": (None, False, "1:1"), # 3 images, no video
+    "video": (0, True, "1:1"),        # one 10 second video
+    "reel": (0, True, "9:16"),        # one 10 second vertical video
 }
  
  
@@ -798,7 +800,9 @@ def parse_media_request(text: str, fmt: str = "") -> dict:
     The user's own words always win."""
     t = re.sub(r"https?://\S+", " ", text or "").lower()       # numbers inside links must not count
     t = t.replace("\u2013", "-").replace("\u2014", "-").replace("\u2019", "'")
-    d_images, d_video, d_aspect = FORMAT_DEFAULTS.get(fmt, (default_images(), True, "1:1"))
+    d_images, d_video, d_aspect = FORMAT_DEFAULTS.get(fmt, (None, True, "1:1"))
+    if d_images is None:
+        d_images = default_images()
     notes = []
  
     # ---- images ----
@@ -866,8 +870,16 @@ def parse_media_request(text: str, fmt: str = "") -> dict:
     else:
         aspect = d_aspect
  
+    # ---- sound effects on the video ----
+    if re.search(r"\b(?:no|without|skip)\s+(?:any\s+)?(?:sounds?|audio|music|sfx|bgm)\b|\b(?:silent|mute|muted)\b", t):
+        sound = False
+    elif re.search(r"\b(?:sounds?|audio|music|sfx|bgm|sound\s*effects?)\b", t):
+        sound = True
+    else:
+        sound = env("DEFAULT_SOUND", "1") == "1"
+ 
     return {"images": images, "video": video, "seconds": seconds if video else 0, "aspect": aspect,
-            "asked_images": asked_images, "asked_seconds": asked_seconds, "notes": notes}
+            "sound": bool(video and sound), "asked_images": asked_images, "asked_seconds": asked_seconds, "notes": notes}
  
  
 # Instagram feed pictures must be between 4:5 (tall) and 1.91:1 (wide), so tall posts use 4:5 pictures.
@@ -1426,3 +1438,79 @@ def clip_length(choice="auto"):
     chain = video_chain(choice)
     return chain[0]["clip"] if chain else 5
  
+ 
+# =====================================================================================
+# 5. Sound effects for the video (free)
+# =====================================================================================
+# freesound  : real recorded sounds from freesound.org, only CC0 ones (free for business use, no credit line needed)
+# elevenlabs : AI-made sound effects from a description. Free plan = 10,000 credits a month (about 25 ten-second
+#              sounds) and is for NON-commercial use; business posts need a paid ElevenLabs plan.
+def sound_ready():
+    return bool(env("FREESOUND_API_KEY") or env("ELEVENLABS_API_KEY"))
+ 
+ 
+def sound_freesound(keywords, description, seconds):
+    words = [w for w in re.findall(r"[a-zA-Z]+", keywords or description or "") if len(w) > 2][:5] or ["ambience"]
+    tries = [" ".join(words), " ".join(words[:2]), words[0]]
+    with httpx.Client(timeout=60, follow_redirects=True, headers=UA) as c:
+        for q in dict.fromkeys(tries):
+            r = c.get("https://freesound.org/apiv2/search/", params={
+                "query": q, "token": env("FREESOUND_API_KEY"), "page_size": 8, "sort": "score",
+                "filter": f'license:"Creative Commons 0" duration:[{max(2, min(seconds, 20) // 2)} TO 300]',
+                "fields": "id,name,username,duration,previews"})
+            if r.status_code in (401, 403):
+                raise MediaError("freesound HTTP 401 (FREESOUND_API_KEY wrong)")
+            if r.status_code != 200:
+                raise _http_error("freesound", r)
+            for hit in r.json().get("results") or []:
+                url = (hit.get("previews") or {}).get("preview-hq-mp3")
+                if url:
+                    return _download(url, limit=30 * 1024 * 1024), f"Freesound: \"{hit['name'][:40]}\" by {hit['username']} (CC0)"
+    raise MediaError(f"freesound found no free sound for '{tries[0]}'")
+ 
+ 
+def sound_elevenlabs(keywords, description, seconds):
+    with httpx.Client(timeout=120) as c:
+        r = c.post("https://api.elevenlabs.io/v1/sound-generation",
+                   headers={"xi-api-key": env("ELEVENLABS_API_KEY"), **UA},
+                   json={"text": (description or keywords)[:450], "duration_seconds": float(min(30, max(1, seconds))),
+                         "prompt_influence": 0.5, "model_id": env("ELEVENLABS_SFX_MODEL", "eleven_text_to_sound_v3")})
+    if r.status_code != 200:
+        raise _http_error("elevenlabs", r)
+    return r.content, "ElevenLabs AI sound"
+ 
+ 
+def sound_chain():
+    order = ["freesound", "elevenlabs"]
+    if env("SOUND_PROVIDER") == "elevenlabs":
+        order.reverse()
+    keys = {"freesound": "FREESOUND_API_KEY", "elevenlabs": "ELEVENLABS_API_KEY"}
+    return [n for n in order if env(keys[n])]
+ 
+ 
+def add_sound(video, keywords, description, seconds):
+    """Puts a sound track under the video (looped to the full length, soft fade in and out).
+    Returns a note for the progress list. The picture is not re-encoded."""
+    funcs = {"freesound": sound_freesound, "elevenlabs": sound_elevenlabs}
+    errors = []
+    for name in sound_chain():
+        try:
+            audio, credit = funcs[name](keywords, description, seconds)
+            if len(audio) < 2000:
+                raise MediaError("the sound came back empty")
+            src = video.with_name("_sound.mp3")
+            src.write_bytes(audio)
+            out = video.with_name("_with_sound.mp4")
+            fade_out = max(0.0, seconds - 1.0)
+            _run([ffmpeg_path(), "-y", "-hide_banner", "-i", str(video), "-stream_loop", "-1", "-i", str(src),
+                  "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+                  "-af", f"afade=t=in:st=0:d=0.6,afade=t=out:st={fade_out:.2f}:d=1,volume=0.9",
+                  "-c:a", "aac", "-b:a", "128k", "-t", f"{seconds:.2f}", "-movflags", "+faststart", str(out)], timeout=300)
+            src.unlink(missing_ok=True)
+            out.replace(video)
+            return credit
+        except Exception as e:
+            print(f"[media] sound {name} failed: {str(e)[:200]}")
+            errors.append(f"{name}: {str(e)[:150]}")
+    raise MediaError(" | ".join(errors) or "no sound service set up (add FREESOUND_API_KEY to .env)")
+

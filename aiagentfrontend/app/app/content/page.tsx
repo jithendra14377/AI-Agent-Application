@@ -10,6 +10,9 @@
 // import { api } from "@/lib/api";
 // import { ContentActions } from "@/components/ContentActions";
 // import { ApprovalPrompt } from "@/components/ApprovalPrompt";
+// import { MediaModelPicker } from "@/components/MediaModelPicker";
+// import { VoiceButton } from "@/components/VoiceButton";
+// import { BusinessPicker } from "@/components/BusinessPicker";
 
 // type Step = { id: number; step_no: number; tool_name: string; status: "running" | "done" | "failed"; output: { error?: string; summary?: string } | null };
 // type Job = {
@@ -21,11 +24,11 @@
 // type JobItem = { id: number; status: string; seo_title: string | null; instruction: string; created_at: string; thumb: number | null; images: number; has_video: boolean; aspect: string };
 // type CType = { key: string; label: string; hint: string };
 // type ModelOpt = { id: string; label: string };
-
+ 
 // type TabKey = "create" | "library" | "templates" | "brand" | "ideas" | "bulk";
 // type FormatKey = "post" | "image" | "video" | "reel" | "carousel";
 // type KindKey = "all" | "posts" | "images" | "videos" | "reels" | "carousels";
-
+ 
 // const TABS: { key: TabKey; label: string; Icon: typeof Sparkles }[] = [
 //   { key: "create", label: "Create Content", Icon: Sparkles },
 //   { key: "library", label: "Content Library", Icon: Layers },
@@ -41,12 +44,21 @@
 //   { key: "reel", label: "Reel/Short", Icon: Film },
 //   { key: "carousel", label: "Carousel", Icon: Layers },
 // ];
+// // The number of images and the video length are decided by the backend from the user's own words
+// // (see the MEDIA PLAN). These lines only name the format, so they can never override "2 images, 10 sec".
 // const FORMAT_HINT: Record<FormatKey, string> = {
-//   post: "Format chosen on screen: a social media post with copy and images. Make a video only if the request asks for one.",
-//   image: "Format chosen on screen: images only, no video.",
-//   video: "Format chosen on screen: include a video.",
-//   reel: "Format chosen on screen: a vertical 9:16 reel with a video.",
-//   carousel: "Format chosen on screen: a carousel of 5 images, no video.",
+//   post: "Format chosen on screen: Post.",
+//   image: "Format chosen on screen: Image.",
+//   video: "Format chosen on screen: Video.",
+//   reel: "Format chosen on screen: Reel/Short (vertical 9:16).",
+//   carousel: "Format chosen on screen: Carousel.",
+// };
+// const FORMAT_DEFAULT: Record<FormatKey, string> = {
+//   post: "3 images, no video",
+//   image: "1 image",
+//   video: "a 10 second video",
+//   reel: "a 10 second vertical video",
+//   carousel: "5 images",
 // };
 // const TONES = ["Professional", "Friendly", "Playful", "Inspirational", "Bold", "Formal", "Warm"];
 // const PLATFORM_OPTS = ["All Platforms", "Instagram", "Facebook", "YouTube", "LinkedIn", "X", "TikTok"];
@@ -57,7 +69,7 @@
 //   { key: "all", label: "All" }, { key: "posts", label: "Posts" }, { key: "images", label: "Images" },
 //   { key: "videos", label: "Videos" }, { key: "reels", label: "Reels" }, { key: "carousels", label: "Carousels" },
 // ];
-
+ 
 // const STEP_LABEL: Record<string, string> = {
 //   read_inputs: "Reading your attachments and links",
 //   plan_content: "Understanding your request",
@@ -87,20 +99,25 @@
 //   draft: { label: "Draft", cls: "bg-slate-400/15 text-slate-300" },
 // };
 // const ICON = { running: "⏳", done: "✅", failed: "❌" } as const;
-
+ 
 // const OK_EXT = [".png", ".jpg", ".jpeg", ".webp", ".pdf", ".txt", ".md", ".csv"];
 // const MAX_FILES = 5;
 // const MAX_TOTAL = 9 * 1024 * 1024;
 // const MAX_PROMPT = 1500;
-
+ 
 // const sel = "h-10 w-full rounded-lg border border-violet-400/40 bg-[#160c3a] px-3 text-sm text-white outline-none focus:border-cyan-300 disabled:opacity-50";
 // const opt = "bg-[#160c3a] text-white";
-
+ 
 // export default function ContentStudio() {
 //   const [tab, setTab] = useState<TabKey>("create");
 //   const [format, setFormat] = useState<FormatKey>("post");
 //   const [ctype, setCtype] = useState("auto");
 //   const [model, setModel] = useState("auto");
+//   const [imageModel, setImageModel] = useState("auto");
+//   const [videoModel, setVideoModel] = useState("auto");
+//   const [business, setBusiness] = useState("auto");
+//   const [dragging, setDragging] = useState(false);
+//   const voiceBase = useRef<string | null>(null);
 //   const [tone, setTone] = useState("Professional");
 //   const [platform, setPlatform] = useState("All Platforms");
 //   const [language, setLanguage] = useState("English");
@@ -124,27 +141,50 @@
 //   const startedRef = useRef<number | null>(null);
 //   const [ask, setAsk] = useState(false);
 //   const [asking, setAsking] = useState(false);
-
+ 
+//   // Thumbnails for pasted / attached pictures, like ChatGPT and Claude show them
+//   const [previews, setPreviews] = useState<string[]>([]);
+//   useEffect(() => {
+//     const urls = files.map((f) => (f.type.startsWith("image/") ? URL.createObjectURL(f) : ""));
+//     setPreviews(urls);
+//     return () => urls.forEach((u) => u && URL.revokeObjectURL(u));
+//   }, [files]);
+ 
+//   // Voice: the spoken words are added after what is already typed
+//   function onVoice(text: string, final: boolean) {
+//     if (voiceBase.current === null) voiceBase.current = prompt;
+//     if (!text) { voiceBase.current = null; return; }          // listening ended
+//     const base = voiceBase.current;
+//     const next = (base ? base.replace(/\s+$/, "") + " " : "") + text;
+//     setPrompt(next.slice(0, MAX_PROMPT));
+//     if (final) voiceBase.current = next;
+//   }
+ 
+//   function onDrop(e: React.DragEvent) {
+//     e.preventDefault(); setDragging(false);
+//     if (e.dataTransfer.files?.length) addFiles(Array.from(e.dataTransfer.files));
+//   }
+ 
 //   const loadJobs = useCallback(() => {
 //     api<JobItem[]>("/jobs").then(setJobs).catch(() => {});
 //   }, []);
-
+ 
 //     const afterChange = useCallback(() => {
 //     loadJobs();
 //     if (jobId) api<Job>(`/jobs/${jobId}`).then(setJob).catch(() => {});
 //   }, [jobId, loadJobs]);
-
+ 
 //   const afterDelete = useCallback((id: number) => {
 //     loadJobs();
 //     if (id === jobId) { setJob(null); setJobId(null); }
 //   }, [jobId, loadJobs]);
-
+ 
 //   useEffect(() => {
 //     api<CType[]>("/content-types").then(setTypes).catch(() => {});
 //     api<ModelOpt[]>("/models").then(setModels).catch(() => {});
 //     loadJobs();
 //   }, [loadJobs]);
-
+ 
 //   // Poll the job every 1.5 s while the agent is working
 //   useEffect(() => {
 //     if (!jobId) return;
@@ -167,7 +207,7 @@
 //     tick();
 //     return () => { stop = true; clearTimeout(timer); };
 //   }, [jobId, loadJobs]);
-
+ 
 //   function addFiles(list: File[]) {
 //     setError("");
 //     const next = [...files];
@@ -180,23 +220,25 @@
 //     if (next.reduce((sum, f) => sum + f.size, 0) > MAX_TOTAL) { setError("Attachments are too large (9 MB in total)."); return; }
 //     setFiles(next);
 //   }
-
+ 
 //   function onPaste(e: React.ClipboardEvent) {
 //     const imgs = Array.from(e.clipboardData.files).filter((f) => f.type.startsWith("image/"));
 //     if (!imgs.length) return;
 //     e.preventDefault();
-//     addFiles(imgs.map((f, i) => new File([f], `screenshot-${Date.now()}-${i}.png`, { type: f.type })));
+//     const ext = (t: string) => (t === "image/jpeg" ? "jpg" : t === "image/webp" ? "webp" : "png");
+//     addFiles(imgs.map((f, i) => new File([f], `pasted-${Date.now()}-${i}.${ext(f.type)}`, { type: f.type })));
 //   }
-
+ 
 //   // The screen choices are sent as plain-language hints. The user's own words win.
 //   function buildInstruction() {
 //     const lines = [prompt.trim(), "", FORMAT_HINT[format], `Tone: ${tone}.`];
 //     if (platform !== "All Platforms") lines.push(`Main platform: ${platform} (still write every platform's caption).`);
 //     if (language !== "English") lines.push(`Write all the text in ${language}.`);
 //     lines.push("If the request above names a number of images, a video length or a language, those exact words win over these screen choices.");
+//     lines.push("Use any link in the request as the main source of facts about what is being promoted.");
 //     return lines.join("\n");
 //   }
-
+ 
 //   async function start() {
 //     setError(""); setJob(null); setJobId(null); setStarting(true);
 //     try {
@@ -204,6 +246,11 @@
 //       fd.append("instruction", buildInstruction());
 //       fd.append("content_type", ctype);
 //       fd.append("model", model);
+//       fd.append("prompt", prompt.trim());          // the user's own words: counts and length are read from these
+//       fd.append("post_format", format);
+//       fd.append("image_model", imageModel);
+//       fd.append("video_model", videoModel);
+//       fd.append("brand_id", business);            // "auto", "all" or a business id
 //       files.forEach((f) => fd.append("files", f));
 //       const { id } = await api<{ id: number }>("/jobs", { method: "POST", body: fd });
 //       startedRef.current = id;
@@ -217,17 +264,18 @@
 //       setStarting(false);
 //     }
 //   }
-
+ 
 //   function clearAll() {
+//     voiceBase.current = null;
 //     setTab("create"); setPrompt(""); setFiles([]); setError(""); setJob(null); setJobId(null);
 //     topRef.current?.scrollIntoView({ behavior: "smooth" });
 //   }
-
+ 
 //   function openJob(id: number) {
 //     setTab("create"); setError(""); setJob(null); setJobId(id); setRtab("preview");
 //     topRef.current?.scrollIntoView({ behavior: "smooth" });
 //   }
-
+ 
 //     async function sendForApproval() {
 //     if (!jobId) return;
 //     setAsking(true);
@@ -243,13 +291,13 @@
 //       setAsking(false);
 //     }
 //   }
-
+ 
 //   const working = starting || job?.status === "generating";
 //   const hint = types.find((t) => t.key === ctype)?.hint ?? "";
 //   const images = job?.assets.filter((a) => a.kind === "image") ?? [];
 //   const videos = job?.assets.filter((a) => a.kind === "video") ?? [];
 //   const captionFor = job ? (job.copy_by_platform[pplat] ?? job.description ?? "") : "";
-
+ 
 //   const filtered = useMemo(() => jobs.filter((j) => {
 //     const text = `${j.seo_title ?? ""} ${j.instruction}`.toLowerCase();
 //     if (search && !text.includes(search.toLowerCase())) return false;
@@ -263,7 +311,7 @@
 //       default: return true;
 //     }
 //   }), [jobs, search, statusF, kind]);
-
+ 
 //   const libraryUI = (
 //     <section className="sf-panel mt-3 p-4">
 //       <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -293,7 +341,7 @@
 //           </select>
 //         </div>
 //       </div>
-
+ 
 //       {filtered.length === 0 ? (
 //         <p className="py-6 text-center text-sm text-violet-200/70">{jobs.length === 0 ? "No content yet. Create your first one above." : "Nothing matches these filters."}</p>
 //       ) : (
@@ -331,7 +379,7 @@
 //       )}
 //     </section>
 //   );
-
+ 
 //   return (
 //     <div className="pb-4">
 //       <ApprovalPrompt open={ask} busy={asking} onOk={sendForApproval} onCancel={() => setAsk(false)} />
@@ -349,7 +397,7 @@
 //           <Plus className="h-4 w-4" /> New Content
 //         </button>
 //       </div>
-
+ 
 //       <div className="sf-panel mb-3 flex flex-wrap gap-1 p-1.5">
 //         {TABS.map(({ key, label, Icon }) => (
 //           <button key={key} type="button" onClick={() => setTab(key)}
@@ -358,9 +406,9 @@
 //           </button>
 //         ))}
 //       </div>
-
+ 
 //       {tab === "library" && libraryUI}
-
+ 
 //       {(tab === "templates" || tab === "brand" || tab === "ideas" || tab === "bulk") && (
 //         <div className="sf-panel grid min-h-60 place-items-center p-8 text-center">
 //           <div>
@@ -369,7 +417,7 @@
 //           </div>
 //         </div>
 //       )}
-
+ 
 //       {tab === "create" && (
 //         <>
 //           <div className="grid gap-3 lg:grid-cols-[minmax(340px,430px)_1fr]">
@@ -378,7 +426,7 @@
 //               <h2 className="mb-3 flex items-center gap-2 text-lg font-bold">
 //                 <Sparkles className="h-5 w-5 text-purple-300" /> AI Content Creator
 //               </h2>
-
+ 
 //               <div className="mb-3 flex flex-wrap gap-1 rounded-xl border border-violet-400/25 bg-white/5 p-1">
 //                 {FORMATS.map(({ key, label, Icon }) => (
 //                   <button key={key} type="button" onClick={() => setFormat(key)}
@@ -387,17 +435,19 @@
 //                   </button>
 //                 ))}
 //               </div>
-//               {(format === "video" || format === "reel") && (
-//                 <p className="mb-3 text-[11px] text-amber-200/80">Tip: add the length in your idea, for example “15 seconds”. If you don’t, the video is 10 seconds.</p>
-//               )}
-
+//               <p className="mb-3 text-[11px] text-amber-200/80">
+//                 Say what you want in your idea, for example “2 images and a 15 second video”. If you don’t, you get {FORMAT_DEFAULT[format]}. Most: 5 images, 45 seconds.
+//               </p>
+ 
+//               <BusinessPicker value={business} onChange={setBusiness} className={sel} optionClass={opt} />
 //               <label className="mb-1 block text-xs text-violet-200/80">Content type</label>
 //               <select value={ctype} onChange={(e) => setCtype(e.target.value)} className={sel}>
 //                 {types.map((t) => <option key={t.key} value={t.key} className={opt}>{t.label}</option>)}
 //               </select>
-
+ 
 //               <label className="mb-1 mt-3 block text-xs text-violet-200/80">Describe your content idea <span className="text-red-300">*</span></label>
-//               <div className="rounded-xl border border-violet-400/40 bg-white/5 focus-within:border-cyan-300">
+//               <div onDragOver={(e) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={onDrop}
+//                 className={`rounded-xl border bg-white/5 focus-within:border-cyan-300 ${dragging ? "border-cyan-300 bg-cyan-400/10" : "border-violet-400/40"}`}>
 //                 <textarea
 //                   value={prompt}
 //                   maxLength={MAX_PROMPT}
@@ -407,10 +457,18 @@
 //                   className="h-32 w-full resize-none bg-transparent p-3 text-sm outline-none"
 //                 />
 //                 {files.length > 0 && (
-//                   <div className="flex flex-wrap gap-2 px-3 pb-2">
-//                     {files.map((f, i) => (
-//                       <span key={i} className="flex items-center gap-1 rounded-full bg-purple-600/30 py-1 pl-2 pr-1 text-xs">
-//                         <FileText className="h-3 w-3" />
+//                   <div className="flex flex-wrap items-end gap-2 px-3 pb-2">
+//                     {files.map((f, i) => previews[i] ? (
+//                       <div key={i} className="group relative h-16 w-16 overflow-hidden rounded-lg border border-violet-400/40 bg-black/30" title={f.name}>
+//                         <img src={previews[i]} alt={f.name} className="h-full w-full object-cover" />
+//                         <button type="button" aria-label="Remove picture" onClick={() => setFiles(files.filter((_, j) => j !== i))}
+//                           className="absolute right-0.5 top-0.5 grid h-5 w-5 place-items-center rounded-full bg-black/70 text-white hover:bg-red-500">
+//                           <X className="h-3 w-3" />
+//                         </button>
+//                       </div>
+//                     ) : (
+//                       <span key={i} className="flex h-9 items-center gap-1 rounded-lg bg-purple-600/30 py-1 pl-2 pr-1 text-xs" title={f.name}>
+//                         <FileText className="h-3.5 w-3.5" />
 //                         <span className="max-w-[9rem] truncate">{f.name}</span>
 //                         <button type="button" aria-label="Remove attachment" onClick={() => setFiles(files.filter((_, j) => j !== i))}
 //                           className="rounded-full p-0.5 hover:bg-white/20"><X className="h-3 w-3" /></button>
@@ -423,13 +481,14 @@
 //                     className="grid h-8 w-8 shrink-0 place-items-center rounded-full border border-violet-400/50 hover:bg-white/10">
 //                     <Plus className="h-4 w-4" />
 //                   </button>
-//                   <span className="flex-1 text-[11px] text-violet-200/60">Add files or pictures, paste a screenshot (Ctrl+V), or paste links in your idea.</span>
+//                   <VoiceButton language={language} disabled={working} onText={onVoice} onError={setError} />
+//                   <span className="flex-1 text-[11px] text-violet-200/60">Add or drop files, paste a picture (Ctrl+V), speak with the mic, or paste links.</span>
 //                   <span className="text-[11px] text-violet-200/60">{prompt.length}/{MAX_PROMPT}</span>
 //                 </div>
 //               </div>
 //               <input ref={fileRef} type="file" multiple accept="image/*,.pdf,.txt,.md,.csv" className="hidden"
 //                 onChange={(e) => { addFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
-
+ 
 //               <div className="mt-3 grid grid-cols-3 gap-2">
 //                 <div>
 //                   <label className="mb-1 block text-xs text-violet-200/80">Content Tone</label>
@@ -450,7 +509,7 @@
 //                   </select>
 //                 </div>
 //               </div>
-
+ 
 //               <button type="button" onClick={() => setAdvanced(!advanced)}
 //                 className="mt-3 flex w-full items-center justify-between rounded-lg border border-violet-400/30 bg-white/5 px-3 py-2 text-sm hover:bg-white/10">
 //                 <span className="flex items-center gap-2"><SlidersHorizontal className="h-4 w-4" /> Advanced Options</span>
@@ -458,19 +517,17 @@
 //               </button>
 //               {advanced && (
 //                 <div className="mt-2 rounded-lg border border-violet-400/20 bg-white/5 p-3">
-//                   <label className="mb-1 block text-xs text-violet-200/80">AI model</label>
+//                   <label className="mb-1 block text-xs text-violet-200/80">Text model (writes the SEO title, description, hashtags and captions)</label>
 //                   <select value={model} onChange={(e) => setModel(e.target.value)} className={sel}>
 //                     <option value="auto" className={opt}>Auto (recommended)</option>
 //                     {models.map((m) => <option key={m.id} value={m.id} className={opt}>{m.label}</option>)}
 //                   </select>
-//                   <p className="mt-1 text-[11px] text-violet-200/50">
-//                     Images: FLUX.1 schnell · Video: Magic Hour AI video. If the chosen model is busy, another one takes over.
-//                   </p>
+//                   <MediaModelPicker imageModel={imageModel} videoModel={videoModel} onImage={setImageModel} onVideo={setVideoModel} />
 //                 </div>
 //               )}
-
+ 
 //               {error && <p role="alert" className="mt-3 rounded-lg bg-red-500/15 px-3 py-2 text-sm text-red-300">{error}</p>}
-
+ 
 //               <div className="mt-3 grid grid-cols-[1fr_auto] gap-2">
 //                 <button type="button" onClick={start} disabled={working || prompt.trim().length < 5}
 //                   className="sf-btn flex h-11 items-center justify-center gap-2 text-sm">
@@ -482,7 +539,7 @@
 //                 </button>
 //               </div>
 //             </section>
-
+ 
 //             {/* ---------- Generated content + platform previews ---------- */}
 //             <div className="grid gap-3 xl:grid-cols-[1fr_290px]">
 //               <section className="sf-panel p-4">
@@ -508,20 +565,20 @@
 //                         {job?.assets.map((a, i) => (
 //                           <a key={a.id} href={`/api/assets/${a.id}/file?download=1`}
 //                             className="block rounded px-3 py-1.5 hover:bg-white/10">
-//                             {a.kind === "video" ? "Video" : `Image ${i + 1}`}
-//                                                 {job && (
-//                       <ContentActions job={{ id: job.id, status: job.status, title: job.seo_title }}
-//                         onChanged={afterChange} onDeleted={afterDelete} />
-//                     )}
+//                             {a.kind === "video" ? "Video" : `Image ${job.assets.filter((x) => x.kind === "image").findIndex((x) => x.id === a.id) + 1}`}
 //                           </a>
 //                         ))}
 //                       </div>
 //                     </details>
+//                     {job && (
+//                       <ContentActions job={{ id: job.id, status: job.status, title: job.seo_title }}
+//                         onChanged={afterChange} onDeleted={afterDelete} />
+//                     )}
 //                   </div>
 //                 </div>
-
+ 
 //                 {!job && <p className="py-10 text-center text-sm text-violet-200/70">Nothing yet. Describe your idea, then press Generate Content.</p>}
-
+ 
 //                 {job && (
 //                   <>
 //                     <details open={job.status === "generating" || job.status === "failed"} className="mb-3 rounded-lg border border-violet-400/20 bg-white/5 p-3">
@@ -539,16 +596,16 @@
 //                     <p className={`mb-3 rounded-lg px-3 py-2 text-sm ${job.status === "failed" ? "bg-red-500/15 text-red-300" : "bg-amber-400/10 text-amber-300"}`}>
 //                       {STATUS_TEXT[job.status] ?? (BADGE[job.status]?.label ?? job.status)}
 //                     </p>
-
+ 
 //                     <div className="mb-3 flex flex-wrap gap-1 rounded-xl border border-violet-400/25 bg-white/5 p-1 text-xs">
 //                       {([["preview", "Post Preview"], ["caption", "Caption"], ["hashtags", "Hashtags"], ["variations", "Platform Variations"]] as const).map(([k, l]) => (
 //                         <button key={k} type="button" onClick={() => setRtab(k)}
 //                           className={`rounded-lg px-3 py-1.5 ${rtab === k ? "sf-nav-active text-white" : "text-violet-200/80 hover:bg-white/5"}`}>{l}</button>
 //                       ))}
 //                     </div>
-
+ 
 //                     {!job.seo_title && <p className="text-sm text-violet-200/70">The content appears here as the agent finishes each step.</p>}
-
+ 
 //                     {job.seo_title && rtab === "preview" && (
 //                       <div className="space-y-3">
 //                         {videos.map((a) => <video key={a.id} controls src={`/api/assets/${a.id}/file`} className="w-full rounded-xl" />)}
@@ -591,7 +648,7 @@
 //                   </>
 //                 )}
 //               </section>
-
+ 
 //               <section className="sf-panel self-start p-4">
 //                 <h3 className="mb-3 flex items-center gap-2 font-bold"><Megaphone className="h-4 w-4 text-purple-300" /> Platform Previews</h3>
 //                 <div className="mb-3 flex flex-wrap gap-2">
@@ -626,15 +683,15 @@
 //               </section>
 //             </div>
 //           </div>
-
+ 
 //           {libraryUI}
 //         </>
 //       )}
 //     </div>
 //   );
 // }
-
-
+ 
+ 
 "use client";
 /* eslint-disable @next/next/no-img-element */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -690,11 +747,11 @@ const FORMAT_HINT: Record<FormatKey, string> = {
   carousel: "Format chosen on screen: Carousel.",
 };
 const FORMAT_DEFAULT: Record<FormatKey, string> = {
-  post: "3 images, no video",
-  image: "1 image",
+  post: "3 images and a 10 second video",
+  image: "3 images",
   video: "a 10 second video",
   reel: "a 10 second vertical video",
-  carousel: "5 images",
+  carousel: "3 images",
 };
 const TONES = ["Professional", "Friendly", "Playful", "Inspirational", "Bold", "Formal", "Warm"];
 const PLATFORM_OPTS = ["All Platforms", "Instagram", "Facebook", "YouTube", "LinkedIn", "X", "TikTok"];
@@ -711,7 +768,8 @@ const STEP_LABEL: Record<string, string> = {
   plan_content: "Understanding your request",
   write_copy: "Writing SEO title, description and hashtags",
   generate_image: "Creating an image",
-  generate_video: "Generating the AI video (can take a few minutes)",
+  generate_video: "Making the video (can take a few minutes)",
+  add_sound: "Adding sound effects",
   submit_for_approval: "Submitting for manager approval",
   agent_error: "Agent error",
 };
@@ -1070,7 +1128,7 @@ export default function ContentStudio() {
                 ))}
               </div>
               <p className="mb-3 text-[11px] text-amber-200/80">
-                Say what you want in your idea, for example “2 images and a 15 second video”. If you don’t, you get {FORMAT_DEFAULT[format]}. Most: 5 images, 45 seconds.
+                Say what you want in your idea, for example “2 images and a 15 second video”. If you don’t, you get {FORMAT_DEFAULT[format]}. Most: 5 images, 45 seconds. Videos get sound effects; write “no sound” to skip them.
               </p>
  
               <label className="mb-1 block text-xs text-violet-200/80">Content type</label>

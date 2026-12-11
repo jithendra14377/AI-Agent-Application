@@ -656,10 +656,11 @@
 #                      "image_model": job.get("image_model") or "auto", "video_model": job.get("video_model") or "auto"})
 #         have_images = counts(pool, job_id)[0]
 #         need_prompts = max(0, plan["images"] - have_images)
-#         clip = media.clip_length(plan["video_model"])
+#         chain = media.video_chain(plan["video_model"])
+#         clip = chain[0]["clip"] if chain else 5
 #         need_shots = 0 if not plan["video"] else max(1, min(9, math.ceil(plan["seconds"] / max(3, min(clip, plan["seconds"])))))
-#         if plan["video"] and plan["video_model"] == "slideshow":
-#             need_shots = 1
+#         if plan["video"] and chain and chain[0]["provider"] == "slideshow":
+#             need_shots = max(2, min(6, math.ceil(plan["seconds"] / 4)))   # one scene picture per shot
 #         plan["image_prompts_needed"], plan["video_shots_needed"] = need_prompts, need_shots
 #         bits = [f"{plan['images']} image{'s' if plan['images'] != 1 else ''}"]
 #         bits.append(f"{plan['seconds']} second video" if plan["video"] else "no video")
@@ -719,7 +720,6 @@
 #     except Exception as e:
 #         print(f"[agent] job {job_id} crashed: {e!r}")
 #         fail_job(pool, job_id, f"{type(e).__name__}: {str(e)[:200]}")
- 
 
 
 """SocialFlow AI agent.
@@ -781,6 +781,12 @@ Captions (one per platform):
 - tiktok: very short and punchy, 1 or 2 lines, 3 hashtags.
 If the user gave a link (course page, shop, booking page), put that exact link in the facebook, linkedin, x and youtube captions.
  
+Show the situation the user describes (most important):
+- If the request describes a situation or action (for example "a cheetah hunting a deer", "students celebrating results", "rain falling on a tea estate"), EVERY image and EVERY video shot must show THAT situation happening, not a generic picture of the subject.
+- Tell it as a short story in order: the setting, the build-up, the main moment, the ending. Example for "a cheetah hunting a deer": 1 a cheetah crouching low in golden savanna grass watching a grazing deer, 2 the cheetah sprinting at full speed with dust flying, 3 the deer leaping away as the cheetah closes in, 4 the cheetah resting in the grass at sunset.
+- Keep the user's exact subjects, place, time of day and mood. If they say "in the rain", "at night" or "in Hyderabad", every prompt says so.
+- This is a social media post, not a film: tasteful, no blood, gore or injury, the climax shown through speed, tension and motion.
+ 
 Image prompts (create_media image_prompts):
 - Exactly the number in the MEDIA PLAN. Each one shows the REAL subject of the request from a different angle or moment, in story order.
   Example for an online Python course: 1 a focused learner at a laptop with colourful code-like shapes on screen in a bright modern room, 2 a close-up of hands typing with a cup of coffee, 3 a proud learner celebrating a finished project.
@@ -792,7 +798,12 @@ Image prompts (create_media image_prompts):
 Video shots (create_media video_shots):
 - Exactly the number in the MEDIA PLAN. Each shot is ONE continuous moving scene of about 5 seconds; together they tell the story in order.
 - 30 to 70 words each: the same main subject, what MOVES (people walking, steam rising, camera slowly pushing in, product rotating), the camera movement, the setting and the lighting.
-- No written text, logos or recognisable real people. Keep it tasteful: no blood or gore."""
+- No written text, logos or recognisable real people. Keep it tasteful: no blood or gore.
+ 
+Sound (create_media sound), only when the MEDIA PLAN says sound: yes:
+- keywords: 2 to 4 plain English words a sound library understands, the main sound first (for example "savanna wind birds", "cafe ambience chatter", "upbeat corporate music", "rain thunder").
+- description: one sentence describing the sound for the whole video (for example "Wind through dry savanna grass, distant birds, then fast running footsteps and a tense low drum").
+- Products, courses and businesses usually suit light background music; nature and places suit natural sounds."""
  
 EXTRA = """
  
@@ -838,6 +849,8 @@ TOOLS = [
                               "properties": {"prompt": {"type": "string"}, "caption": {"type": "string"}}},
                 },
                 "video_shots": {"type": "array", "items": {"type": "string"}},
+                "sound": {"type": "object", "properties": {"keywords": {"type": "string"},
+                                                            "description": {"type": "string"}}},
             },
         },
     ),
@@ -1237,6 +1250,17 @@ def tool_create_media(pool, job_id, a):
                                             "summary": f"{length:g} second video made with {label}"
                                                        + (f" from {n_clips} AI clips" if model_id != "slideshow" else "")})
                 video_note = f"{length:g} s video made"
+                if plan.get("sound"):
+                    snd = a.get("sound") if isinstance(a.get("sound"), dict) else {}
+                    kw = str(snd.get("keywords") or "").strip() or (job.get("seo_title") or "ambience")
+                    desc = str(snd.get("description") or kw).strip()
+                    sid = log_step(pool, job_id, "add_sound", {"keywords": kw[:100], "description": desc[:300]})
+                    try:
+                        credit = media.add_sound(path, kw, desc, length)
+                        finish_step(pool, sid, {"ok": True, "summary": "Sound added · " + credit})
+                        video_note += " with sound"
+                    except Exception as e:
+                        finish_step(pool, sid, {"error": "No sound added (the video stays silent): " + str(e)[:300]})
             except Exception as e:
                 print(f"[agent] job {job_id} video failed: {e}")
                 finish_step(pool, step_id, {"error": "Video failed: " + str(e)[:500]})
@@ -1388,6 +1412,10 @@ def run_agent(pool, job_id):
         plan["image_prompts_needed"], plan["video_shots_needed"] = need_prompts, need_shots
         bits = [f"{plan['images']} image{'s' if plan['images'] != 1 else ''}"]
         bits.append(f"{plan['seconds']} second video" if plan["video"] else "no video")
+        if plan["video"]:
+            bits.append("with sound" if plan["sound"] and media.sound_ready() else "no sound")
+            if plan["sound"] and not media.sound_ready():
+                plan["sound"] = False
         bits.append(f"shape {plan['aspect_ratio']}")
         plan["summary"] = "Plan: " + ", ".join(bits) + (" · " + " ".join(plan["notes"]) if plan["notes"] else "")
         log_step(pool, job_id, "plan_content", {"prompt": prompt[:500], "format": fmt}, status="done", output=plan)
@@ -1396,7 +1424,11 @@ def run_agent(pool, job_id):
                       f"- image_prompts: exactly {need_prompts}\n"
                       f"- video_shots: exactly {need_shots}" + (f" (the system joins them into ONE {plan['seconds']} second video)"
                                                                 if need_shots else " (no video)") + "\n"
-                      f"- shape: {plan['aspect_ratio']}")
+                      f"- shape: {plan['aspect_ratio']}\n"
+                      f"- sound: {'yes, give create_media a sound object' if plan['sound'] else 'no'}")
+        scene = re.sub(r"https?://\S+", "", prompt).strip()
+        media_plan += ("\n\nSCENE TO SHOW (the user's own words; every image and video shot must show this situation):\n"
+                       + scene[:600])
  
         # 3. The brain writes, our tools make the media
         choice = job["model_choice"]
@@ -1444,4 +1476,3 @@ def run_agent(pool, job_id):
     except Exception as e:
         print(f"[agent] job {job_id} crashed: {e!r}")
         fail_job(pool, job_id, f"{type(e).__name__}: {str(e)[:200]}")
- 

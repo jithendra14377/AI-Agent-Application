@@ -42,3 +42,15 @@ COMMIT;
  
 SELECT 'schema_011 done' AS result;
  
+
+-- INSERT INTO brands (user_id, name, category, keywords, is_default)
+-- SELECT id, 'Academic', 'education', 'course, admission, batch, students', TRUE
+-- FROM users WHERE email = 'your-login-email@example.com';
+
+-- UPDATE platform_connections c SET brand_id = b.id
+-- FROM brands b JOIN users u ON u.id = b.user_id
+-- WHERE u.email = 'your-login-email@example.com' AND b.name = 'Academic'
+--   AND c.user_id = u.id AND c.brand_id IS NULL;
+
+-- SELECT c.platform, c.account_name, b.name AS business
+-- FROM platform_connections c LEFT JOIN brands b ON b.id = c.brand_id ORDER BY c.platform;

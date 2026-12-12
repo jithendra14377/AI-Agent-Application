@@ -739,23 +739,57 @@ def reject_job(job_id: int, body: DecisionIn, user=Depends(require_manager)):
     return {"ok": True, "post_code": code}
 
 
+# @app.post("/api/jobs/{job_id}/submit")
+# def submit_job(job_id: int, user=Depends(require_user)):
+#     """The user pressed OK: send a draft (or a revoked item) to the admin."""
+#     job = get_job_or_404(job_id, user)
+#     if job["owner_id"] != user["id"]:
+#         raise HTTPException(403, "Only the author can send this for approval.")
+#     if job["status"] not in ("draft", "rejected"):
+#         raise HTTPException(409, "Only drafts and revoked items can be sent for approval.")
+#     code = post_code(job_id)
+#     with pool.connection() as conn:
+#         conn.execute("UPDATE content_jobs SET status='pending_approval', rejection_reason=NULL, updated_at=NOW() WHERE id=%s", (job_id,))
+#         audit(conn, user["id"], "job_submitted", job_id)
+#         notify_admins(conn, "approval_request", "approvals", job_id,
+#                       f"New content waiting for approval: POST ID {code} from {user['name']}")
+#         brands.refresh_auto(pool, job_id)
+#     return {"ok": True, "post_code": code}
 @app.post("/api/jobs/{job_id}/submit")
 def submit_job(job_id: int, user=Depends(require_user)):
     """The user pressed OK: send a draft (or a revoked item) to the admin."""
     job = get_job_or_404(job_id, user)
+
     if job["owner_id"] != user["id"]:
         raise HTTPException(403, "Only the author can send this for approval.")
+
     if job["status"] not in ("draft", "rejected"):
         raise HTTPException(409, "Only drafts and revoked items can be sent for approval.")
-    code = post_code(job_id)
-    with pool.connection() as conn:
-        conn.execute("UPDATE content_jobs SET status='pending_approval', rejection_reason=NULL, updated_at=NOW() WHERE id=%s", (job_id,))
-        audit(conn, user["id"], "job_submitted", job_id)
-        notify_admins(conn, "approval_request", "approvals", job_id,
-                      f"New content waiting for approval: POST ID {code} from {user['name']}")
-        brands.refresh_auto(pool, job_id)
-    return {"ok": True, "post_code": code}
 
+    code = post_code(job_id)
+
+    # Detect the business BEFORE opening the submission transaction.
+    # This avoids a second connection waiting on a row locked by this transaction.
+    brands.refresh_auto(pool, job_id)
+
+    with pool.connection() as conn:
+        conn.execute(
+            "UPDATE content_jobs SET status='pending_approval', "
+            "rejection_reason=NULL, updated_at=NOW() WHERE id=%s",
+            (job_id,)
+        )
+
+        audit(conn, user["id"], "job_submitted", job_id)
+
+        notify_admins(
+            conn,
+            "approval_request",
+            "approvals",
+            job_id,
+            f"New content waiting for approval: POST ID {code} from {user['name']}"
+        )
+
+    return {"ok": True, "post_code": code}
 
 @app.post("/api/jobs/{job_id}/publish")
 def publish_now(job_id: int, background: BackgroundTasks, user=Depends(current_user)):

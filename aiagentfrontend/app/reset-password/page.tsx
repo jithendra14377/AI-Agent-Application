@@ -1,35 +1,34 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ArrowLeft, Eye, EyeOff, Lock, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Lock, ShieldCheck } from "lucide-react";
 import { api } from "@/lib/api";
-import { AuthShell, Brand } from "@/components/AuthShell";
+import { AuthField, AuthShell, Brand, PasswordMeter, checkConfirm, checkNewPassword } from "@/components/AuthShell";
  
 export default function ResetPasswordPage() {
   const router = useRouter();
-  const [token, setToken] = useState("");
-  const [valid, setValid] = useState<boolean | null>(null);
+  // token from the link: null while the page is first drawn, "" when the link has none
+  const token = useSyncExternalStore(() => () => {}, () => new URLSearchParams(window.location.search).get("token") ?? "", () => null);
+  const [checked, setChecked] = useState<{ token: string; valid: boolean } | null>(null);
+  const valid = token === null ? null : token === "" ? false : checked?.token === token ? checked.valid : null;
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [show, setShow] = useState(false);
+  const [touched, setTouched] = useState({ password: false, confirm: false });
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
  
   useEffect(() => {
-    const t = new URLSearchParams(window.location.search).get("token") ?? "";
-    setToken(t);
-    if (!t) { setValid(false); return; }
-    api<{ valid: boolean }>(`/auth/reset-password/check?token=${encodeURIComponent(t)}`)
-      .then((r) => setValid(r.valid)).catch(() => setValid(false));
-  }, []);
+    if (!token) return;
+    api<{ valid: boolean }>(`/auth/reset-password/check?token=${encodeURIComponent(token)}`)
+      .then((r) => setChecked({ token, valid: r.valid })).catch(() => setChecked({ token, valid: false }));
+  }, [token]);
  
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError("");
-    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password))
-      return setError("Password must be at least 8 characters with a letter and a number.");
-    if (password !== confirm) return setError("The two passwords are different.");
+    setTouched({ password: true, confirm: true });
+    if (!checkNewPassword(password).ok || !checkConfirm(password, confirm).ok) return;
     setLoading(true);
     try {
       await api("/auth/reset-password", { method: "POST", body: JSON.stringify({ token, password }) });
@@ -58,22 +57,17 @@ export default function ResetPasswordPage() {
           <h2 className="text-center text-[1.9rem] font-bold">Set a new password</h2>
           <p className="mb-6 mt-1 text-center text-slate-300/90">Choose a password you haven&apos;t used here before.</p>
           <form onSubmit={onSubmit} noValidate className="space-y-4">
-            <div className="relative">
-              <Lock className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-300/70" />
-              <input type={show ? "text" : "password"} value={password} onChange={(e) => setPassword(e.target.value)}
-                placeholder="New password" autoComplete="new-password" aria-label="New password" className="sf-field" />
-              <button type="button" onClick={() => setShow(!show)} aria-label={show ? "Hide password" : "Show password"}
-                className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-300/70 hover:text-white">
-                {show ? <Eye className="h-5 w-5" /> : <EyeOff className="h-5 w-5" />}
-              </button>
+            {error && <p role="alert" className="sf-alert rounded-xl px-4 py-3 text-[0.95rem]">{error}</p>}
+            <div>
+              <AuthField icon={Lock} id="new-password" password value={password} placeholder="New password" autoComplete="new-password"
+                aria-label="New password" onChange={(e) => { setPassword(e.target.value); setTouched((t) => ({ ...t, password: true })); }}
+                check={checkNewPassword(password)} show={touched.password} />
+              <PasswordMeter password={password} />
             </div>
-            <div className="relative">
-              <Lock className="pointer-events-none absolute left-4 top-1/2 h-5 w-5 -translate-y-1/2 text-slate-300/70" />
-              <input type={show ? "text" : "password"} value={confirm} onChange={(e) => setConfirm(e.target.value)}
-                placeholder="Confirm new password" autoComplete="new-password" aria-label="Confirm new password" className="sf-field" />
-            </div>
-            {error && <p role="alert" className="rounded-xl bg-red-500/15 px-4 py-2.5 text-sm text-red-300">{error}</p>}
-            <button type="submit" disabled={loading} className="sf-signin">{loading ? "Saving…" : "Reset Password"}</button>
+            <AuthField icon={Lock} id="confirm-password" password value={confirm} placeholder="Confirm new password" autoComplete="new-password"
+              aria-label="Confirm new password" onChange={(e) => { setConfirm(e.target.value); setTouched((t) => ({ ...t, confirm: true })); }}
+              check={checkConfirm(password, confirm)} show={touched.confirm} />
+            <button type="submit" disabled={loading || !checkNewPassword(password).ok || !checkConfirm(password, confirm).ok} className="sf-signin">{loading ? "Saving…" : "Reset Password"}</button>
           </form>
         </>
       )}

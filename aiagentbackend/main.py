@@ -1,4 +1,3 @@
-
 # import asyncio, contextvars, os, re, shutil, time, uuid
 # from collections import defaultdict
 # from contextlib import asynccontextmanager
@@ -25,6 +24,9 @@
 # import quotas
 # import user_api
 # import admin_api
+# import access
+# import auth_extra
+# import super_api
 # from fastapi.responses import JSONResponse
 # from settings_store import get_system
 
@@ -56,10 +58,27 @@
 #         (STORAGE_DIR / sub).mkdir(parents=True, exist_ok=True)
 #     print(f"[storage] images, videos and uploads are saved in: {STORAGE_DIR}")
 #     pool.open(wait=True)
+#     try:  # tell the person clearly when the database still needs setup_db.py
+#         with pool.connection() as conn:
+#             missing = [t for t in ("admins", "admin_tab_access", "password_otps", "user_identities")
+#                        if not conn.execute("SELECT to_regclass(%s) IS NOT NULL AS ok", (f"public.{t}",)).fetchone()["ok"]]
+#         if missing:
+#             print("\n" + "=" * 70 + "\n[database] NOT UPDATED YET - missing: " + ", ".join(missing)
+#                   + "\n[database] Stop the backend and run:  python setup_db.py\n" + "=" * 70 + "\n")
+#     except Exception as e:  # never stop the backend because of this check
+#         print(f"[database] could not check tables: {e}")
 #     yield
 #     pool.close()
 
 # app = FastAPI(title="SocialFlow AI API", lifespan=lifespan)
+# @app.exception_handler(psycopg.errors.UndefinedTable)
+# @app.exception_handler(psycopg.errors.UndefinedColumn)
+# async def _db_not_updated(request: Request, exc: Exception):
+#     print(f"[database] {exc}".splitlines()[0] + "  ->  run: python setup_db.py")
+#     return JSONResponse(status_code=503, content={
+#         "detail": "The database is not updated yet. Stop the backend, run  python setup_db.py  in the aiagentbackend folder, then start it again."})
+
+
 # app.add_middleware(
 #     CORSMiddleware,
 #     allow_origins=["http://localhost:3000"],
@@ -120,6 +139,16 @@
 #                 if len(_RATE[ip]) >= limit:
 #                     return JSONResponse({"detail": "Too many requests. Please slow down."}, status_code=429)
 #                 _RATE[ip].append(t)
+#         if is_admin:
+#             need = access.tabs_needed(request.method, path)
+#             if need:
+#                 try:
+#                     role, tabs = await asyncio.to_thread(access.access_of, pool, int(sub.split(":")[1]))
+#                 except Exception:
+#                     role, tabs = "superadmin", set()   # the tables are not there yet: do not lock anyone out
+#                 if role == "admin" and not any(t in tabs for t in need):
+#                     return JSONResponse({"detail": "This tab is locked. You have to pay to use it. Ask the Super Admin to turn it on.",
+#                                          "locked_tab": need[0]}, status_code=403)
 #         if sub.startswith("u:") or (sub and ":" not in sub):
 #             try:
 #                 uid = int(sub.split(":")[-1])
@@ -142,6 +171,7 @@
 #     email: str
 #     password: str
 #     remember: bool = False
+#     portal: str = "auto"   # "auto", "user" or "admin": which account to open when one email has both
 
 
 # class SignupIn(BaseModel):
@@ -158,16 +188,19 @@
 
 
 # def get_account(kind: str, account_id: int):
-#     """Users live in `users`. Super admins live in `superadmins` and get a NEGATIVE id inside the app,
+#     """Users live in `users`. Super admins live in `admins` and get a NEGATIVE id inside the app,
 #     so an admin can never be mistaken for a user (users always have positive ids)."""
 #     with pool.connection() as conn:
 #         if kind == "admin":
-#             row = conn.execute("SELECT id, name, email FROM superadmins WHERE id = %s AND is_active",
+#             row = conn.execute("SELECT id, name, email, role, company FROM admins WHERE id = %s AND is_active",
 #                                (account_id,)).fetchone()
 #             if not row:
 #                 return None
+#             # role stays "super_admin" for every admin so the admin screens keep working;
+#             # admin_role tells the boss ("superadmin") from a paying client ("admin").
 #             return {"id": -row["id"], "name": row["name"], "email": row["email"],
-#                     "plan": "Super Admin", "role": "super_admin", "kind": "admin"}
+#                     "plan": "Super Admin" if row["role"] == "superadmin" else "Admin", "role": "super_admin",
+#                     "kind": "admin", "admin_role": row["role"], "company": row["company"]}
 #         row = conn.execute("SELECT id, name, email, plan, role FROM users WHERE id = %s AND is_active",
 #                            (account_id,)).fetchone()
 #     return {**row, "kind": "user"} if row else None
@@ -222,7 +255,11 @@
 
 
 # def public(u: dict):
-#     return {"name": u["name"], "email": u["email"], "plan": u["plan"], "role": u["role"]}
+#     out = {"name": u["name"], "email": u["email"], "plan": u["plan"], "role": u["role"]}
+#     if u.get("admin_role"):
+#         out["admin_role"] = u["admin_role"]
+#         out["company"] = u.get("company") or ""
+#     return out
 
 
 # def audit(conn, actor_id, action, job_id=None, detail=None, status="success"):
@@ -264,9 +301,6 @@
 #     if not rules.get("allow_signup", True):
 #         raise HTTPException(403, "New sign-ups are closed right now. Please contact the administrator.")
 #     check_password(pw)
-#     with pool.connection() as conn:
-#         if conn.execute("SELECT 1 FROM superadmins WHERE email=%s", (email,)).fetchone():
-#             raise HTTPException(409, "An account with this email already exists.")
 
 #     pending = bool(rules.get("require_approval"))
 #     team_role = rules.get("default_role") if rules.get("default_role") in ("viewer", "editor", "manager", "admin") else "editor"
@@ -332,24 +366,33 @@
 #         raise HTTPException(429, "Too many attempts. Try again in a minute.")
 
 #     email = body.email.strip().lower()
-#     kind = "user"
 #     with pool.connection() as conn:
-#         row = conn.execute(
+#         urow = conn.execute(
 #             "SELECT id, name, email, plan, role, password_hash, status, is_active FROM users WHERE email = %s",
 #             (email,),
 #         ).fetchone()
-#         if not row:
-#             row = conn.execute(
-#                 "SELECT id, name, email, password_hash FROM superadmins WHERE email = %s AND is_active",
-#                 (email,),
-#             ).fetchone()
-#             kind = "admin"
+#         arow = conn.execute(
+#             "SELECT id, name, email, password_hash, role AS admin_role, company FROM admins WHERE email = %s AND is_active",
+#             (email,),
+#         ).fetchone()
 
+#     # One email can have a user account AND an admin account (a client who also uses the app).
+#     # The password decides which one opens; if it fits both, the admin portal opens (portal="user" forces the user one).
 #     pw_bytes = body.password.encode()
-#     ok = False
+#     a_ok = u_ok = False
 #     if len(pw_bytes) <= 72:
-#         stored = row["password_hash"] if row else DUMMY_HASH
-#         ok = bcrypt.checkpw(pw_bytes, stored.encode())
+#         if arow and body.portal != "user":
+#             a_ok = bcrypt.checkpw(pw_bytes, arow["password_hash"].encode())
+#         if urow and body.portal != "admin" and not a_ok:
+#             u_ok = bcrypt.checkpw(pw_bytes, urow["password_hash"].encode())
+#         if not (arow or urow):
+#             bcrypt.checkpw(pw_bytes, DUMMY_HASH.encode())  # same timing when the email is unknown
+#     if a_ok:
+#         kind, row, ok = "admin", arow, True
+#     else:
+#         kind, row, ok = "user", urow if urow else arow, u_ok
+#         if row is arow:
+#             kind = "admin"
 
 #     if not (row and ok):
 #         FAILS[ip].append(now)
@@ -373,9 +416,9 @@
 #             audit(conn, row["id"], "user_login")
 
 #     if kind == "admin":
-#         row = {**row, "plan": "Super Admin", "role": "super_admin"}
+#         row = {**row, "plan": "Super Admin" if row["admin_role"] == "superadmin" else "Admin", "role": "super_admin"}
 #         with pool.connection() as conn:
-#             conn.execute("UPDATE superadmins SET last_login_at = NOW() WHERE id = %s", (row["id"],))
+#             conn.execute("UPDATE admins SET last_login_at = NOW() WHERE id = %s", (row["id"],))
 #             audit(conn, -row["id"], "admin_login")
 
 #     set_login_cookie(response, kind, row["id"], body.remember)
@@ -390,7 +433,13 @@
 
 # @app.get("/api/auth/me")
 # def me(user=Depends(current_user)):
-#     return public(user)
+#     out = public(user)
+#     with pool.connection() as conn:
+#         out["has_user"] = user["kind"] == "user" or bool(conn.execute(
+#             "SELECT 1 FROM users WHERE email=%s AND is_active AND status='active'", (user["email"],)).fetchone())
+#         out["has_admin"] = user["kind"] == "admin" or bool(conn.execute(
+#             "SELECT 1 FROM admins WHERE email=%s AND is_active", (user["email"],)).fetchone())
+#     return out
 
 # class PasswordIn(BaseModel):
 #     current: str
@@ -405,7 +454,7 @@
 #     if len(FAILS[key]) >= 5:
 #         raise HTTPException(429, "Too many attempts. Try again in a minute.")
 #     check_password(body.new)
-#     table, acct = ("superadmins", -user["id"]) if user["kind"] == "admin" else ("users", user["id"])
+#     table, acct = ("admins", -user["id"]) if user["kind"] == "admin" else ("users", user["id"])
 #     with pool.connection() as conn:
 #         row = conn.execute(f"SELECT password_hash FROM {table} WHERE id=%s", (acct,)).fetchone()
 #         cur_bytes = body.current.encode()
@@ -1148,13 +1197,13 @@
 #         audit(conn, user_id, "workspace_updated", None)
 
 # def _user_settings(conn, uid: int) -> dict:
-#     table, acct = ("superadmins", -uid) if uid < 0 else ("users", uid)
+#     table, acct = ("admins", -uid) if uid < 0 else ("users", uid)
 #     row = conn.execute(f"SELECT settings FROM {table} WHERE id=%s", (acct,)).fetchone()
 #     return (row["settings"] if row else None) or {}
 
 
 # def _save_user_settings(conn, uid: int, data: dict):
-#     table, acct = ("superadmins", -uid) if uid < 0 else ("users", uid)
+#     table, acct = ("admins", -uid) if uid < 0 else ("users", uid)
 #     conn.execute(f"UPDATE {table} SET settings=%s WHERE id=%s", (Jsonb(data), acct))
 # # def _user_settings(conn, uid: int) -> dict:
 # #     row = conn.execute("SELECT settings FROM users WHERE id=%s", (uid,)).fetchone()
@@ -1256,7 +1305,7 @@
 #             if any(k not in USER_DEFAULTS["notifications"] for k in body.notifications):
 #                 raise HTTPException(400, "Unknown notification setting.")
 #             mine["notifications"] = {**mine["notifications"], **{k: bool(v) for k, v in body.notifications.items()}}
-#         table, acct = ("superadmins", -user["id"]) if user["id"] < 0 else ("users", user["id"])
+#         table, acct = ("admins", -user["id"]) if user["id"] < 0 else ("users", user["id"])
 #         conn.execute(f"UPDATE {table} SET name=COALESCE(%s, name), settings=%s WHERE id=%s", (name, Jsonb(mine), acct))
 #         # conn.execute("UPDATE users SET name=COALESCE(%s, name), settings=%s WHERE id=%s", (name, Jsonb(mine), user["id"]))
 #         if name:
@@ -1284,7 +1333,7 @@
 #         raise HTTPException(400, "Role must be member or manager.")
 #     check_password(body.password)
 #     with pool.connection() as conn:
-#         if conn.execute("SELECT 1 FROM superadmins WHERE email=%s", (email,)).fetchone():
+#         if conn.execute("SELECT 1 FROM admins WHERE email=%s", (email,)).fetchone():
 #             raise HTTPException(409, "An account with this email already exists.")
 #     pw_hash = bcrypt.hashpw(body.password.encode(), bcrypt.gensalt()).decode()
 #     try:
@@ -1518,7 +1567,7 @@
 #         return conn.execute(
 #             "SELECT a.id, a.action, a.created_at, COALESCE(u.name, sa.name) AS actor, j.seo_title AS job_title, a.job_id "
 #             "FROM audit_log a LEFT JOIN users u ON u.id = a.actor_id "
-#             "LEFT JOIN superadmins sa ON sa.id = a.actor_admin_id "
+#             "LEFT JOIN admins sa ON sa.id = a.actor_admin_id "
 #             "LEFT JOIN content_jobs j ON j.id = a.job_id ORDER BY a.created_at DESC LIMIT 30"
 #             # "SELECT a.id, a.action, a.created_at, u.name AS actor, j.seo_title AS job_title, a.job_id "
 #             # "FROM audit_log a LEFT JOIN users u ON u.id = a.actor_id "
@@ -1572,7 +1621,8 @@
 #     "user": {"pending": "/app/pending", "support": "/app/support", "plan": "/app/dashboard",
 #              "announcement": "/app/dashboard", "integrations": "/app/integrations"},
 #     "admin": {"approvals": "/admin/approvals", "support": "/admin/support", "users": "/admin/users",
-#               "moderation": "/admin/moderation", "usage": "/admin/usage", "billing": "/admin/plans"},
+#               "moderation": "/admin/moderation", "usage": "/admin/usage", "billing": "/admin/plans",
+#               "permissions": "/super/permissions", "access": "/admin/dashboard"},
 # }
 
 
@@ -1682,7 +1732,7 @@
 #             ).fetchall(),
 #             "activity": conn.execute(
 #                 "SELECT a.id, a.action, a.created_at, COALESCE(u.name, sa.name) AS actor FROM audit_log a "
-#                 "LEFT JOIN users u ON u.id = a.actor_id LEFT JOIN superadmins sa ON sa.id = a.actor_admin_id "
+#                 "LEFT JOIN users u ON u.id = a.actor_id LEFT JOIN admins sa ON sa.id = a.actor_admin_id "
 #                 "ORDER BY a.created_at DESC LIMIT 8"
 #                 # "SELECT a.id, a.action, a.created_at, u.name AS actor FROM audit_log a "
 #                 # "LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.created_at DESC LIMIT 8"
@@ -1817,7 +1867,12 @@
 # app.include_router(user_api.build_router(pool, current_user, require_user, audit, notify, notify_admins, check_password))
 # app.include_router(admin_api.build_router(pool, require_super, audit, notify, notify_admins, check_password,
 #                                           server_integrations, health_items))
+
+# # ---------------- Super Admin portal, tab permissions, OTP password reset, Google sign-in, portal switch ----------------
+# app.include_router(super_api.build_router(pool, current_user, audit, notify, check_password, EMAIL_RE))
+# app.include_router(auth_extra.build_router(pool, current_user, set_login_cookie, audit, notify_admins, check_password, DUMMY_HASH))
  
+
 
 
 
@@ -2125,6 +2180,14 @@ def signup(body: SignupIn, response: Response):
     if not rules.get("allow_signup", True):
         raise HTTPException(403, "New sign-ups are closed right now. Please contact the administrator.")
     check_password(pw)
+    with pool.connection() as conn:
+        taken = conn.execute(
+            "SELECT (SELECT 1 FROM admins WHERE LOWER(TRIM(email))=%s) AS admin, "
+            "(SELECT 1 FROM users WHERE LOWER(TRIM(email))=%s) AS usr", (email, email)).fetchone()
+    if taken["admin"]:
+        raise HTTPException(409, "This email belongs to an admin account. Please sign in instead.")
+    if taken["usr"]:
+        raise HTTPException(409, "An account with this email already exists.")
 
     pending = bool(rules.get("require_approval"))
     team_role = rules.get("default_role") if rules.get("default_role") in ("viewer", "editor", "manager", "admin") else "editor"

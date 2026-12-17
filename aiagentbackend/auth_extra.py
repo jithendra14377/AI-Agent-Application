@@ -1,3 +1,4 @@
+
 # """Forgot password with a 6-digit code (OTP), "Continue with Google", and switching between portals.
  
 # OTP:     /api/auth/otp/send   -> emails a 6-digit code (valid 10 minutes, 5 tries)
@@ -185,7 +186,9 @@
 #     # ---------------- Continue with Google ----------------
 #     @r.get("/api/auth/google/status")
 #     def google_status():
-#         return {"ready": google_ready()}
+#         # Open http://localhost:8000/api/auth/google/status to see the exact address to paste into Google Cloud.
+#         return {"ready": google_ready(), "redirect_uri": redirect_uri(),
+#                 "paste_this_in_google_cloud": "Authorized redirect URIs -> " + redirect_uri()}
  
 #     @r.get("/api/auth/google/start")
 #     def google_start():
@@ -196,6 +199,7 @@
 #             "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(), "redirect_uri": redirect_uri(),
 #             "response_type": "code", "scope": "openid email profile", "state": state,
 #             "prompt": "select_account", "access_type": "online"})
+#         print(f"[google sign-in] redirect_uri sent to Google: {redirect_uri()}  (must be listed in Google Cloud > Credentials)")
 #         res = RedirectResponse(url, status_code=302)
 #         res.set_cookie(STATE_COOKIE, state, max_age=600, httponly=True, samesite="lax", secure=False)
 #         return res
@@ -308,7 +312,6 @@
  
 #     return r
  
-
 
 
 
@@ -545,6 +548,25 @@ def build_router(pool, current_user, set_login_cookie, audit, notify_admins, che
  
         rules = get_system(pool)
         created = pending = False
+ 
+        # 1) Is this email an Admin or the Super Admin? Then open THEIR portal and never create a user row.
+        with pool.connection() as conn:
+            admin = conn.execute(
+                "SELECT id, role, is_active FROM admins WHERE LOWER(TRIM(email))=%s ORDER BY id LIMIT 1", (email,)).fetchone()
+            if admin and admin["is_active"]:
+                conn.execute("UPDATE admins SET last_login_at=NOW() WHERE id=%s", (admin["id"],))
+                audit(conn, -admin["id"], "admin_login", detail={"provider": "google"})
+        if admin:
+            if not admin["is_active"]:
+                return back("google=inactive")
+            home = "/super/dashboard" if admin["role"] == "superadmin" else "/admin/dashboard"
+            print(f"[google sign-in] {email} is an {admin['role']} -> {home} (no user row created)")
+            res = RedirectResponse(home, status_code=302)
+            res.delete_cookie(STATE_COOKIE)
+            set_login_cookie(res, "admin", admin["id"], True)
+            return res
+ 
+        # 2) Otherwise it is a normal user: sign in to the existing account, or register a new one.
         with pool.connection() as conn:
             ident = conn.execute("SELECT user_id FROM user_identities WHERE provider='google' AND provider_sub=%s",
                                  (sub,)).fetchone()
@@ -552,7 +574,8 @@ def build_router(pool, current_user, set_login_cookie, audit, notify_admins, che
             if ident:
                 user = conn.execute("SELECT id, name, email, status, is_active FROM users WHERE id=%s", (ident["user_id"],)).fetchone()
             if not user:
-                user = conn.execute("SELECT id, name, email, status, is_active FROM users WHERE email=%s", (email,)).fetchone()
+                user = conn.execute("SELECT id, name, email, status, is_active FROM users WHERE LOWER(TRIM(email))=%s "
+                                    "ORDER BY id LIMIT 1", (email,)).fetchone()
             if not user and rules["users"].get("allow_signup", True):
                 pending = bool(rules["users"].get("require_approval"))
                 role = rules["users"].get("default_role")

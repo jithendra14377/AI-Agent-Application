@@ -1,3 +1,4 @@
+
 # import asyncio, contextvars, os, re, shutil, time, uuid
 # from collections import defaultdict
 # from contextlib import asynccontextmanager
@@ -301,6 +302,14 @@
 #     if not rules.get("allow_signup", True):
 #         raise HTTPException(403, "New sign-ups are closed right now. Please contact the administrator.")
 #     check_password(pw)
+#     with pool.connection() as conn:
+#         taken = conn.execute(
+#             "SELECT (SELECT 1 FROM admins WHERE LOWER(TRIM(email))=%s) AS admin, "
+#             "(SELECT 1 FROM users WHERE LOWER(TRIM(email))=%s) AS usr", (email, email)).fetchone()
+#     if taken["admin"]:
+#         raise HTTPException(409, "This email belongs to an admin account. Please sign in instead.")
+#     if taken["usr"]:
+#         raise HTTPException(409, "An account with this email already exists.")
 
 #     pending = bool(rules.get("require_approval"))
 #     team_role = rules.get("default_role") if rules.get("default_role") in ("viewer", "editor", "manager", "admin") else "editor"
@@ -1871,9 +1880,6 @@
 # # ---------------- Super Admin portal, tab permissions, OTP password reset, Google sign-in, portal switch ----------------
 # app.include_router(super_api.build_router(pool, current_user, audit, notify, check_password, EMAIL_RE))
 # app.include_router(auth_extra.build_router(pool, current_user, set_login_cookie, audit, notify_admins, check_password, DUMMY_HASH))
- 
-
-
 
 
 
@@ -2020,12 +2026,16 @@ async def platform_guard(request: Request, call_next):
                 _RATE[ip].append(t)
         if is_admin:
             need = access.tabs_needed(request.method, path)
-            if need:
+            if need or path.startswith("/api/admin/"):
                 try:
                     role, tabs = await asyncio.to_thread(access.access_of, pool, int(sub.split(":")[1]))
                 except Exception:
-                    role, tabs = "superadmin", set()   # the tables are not there yet: do not lock anyone out
-                if role == "admin" and not any(t in tabs for t in need):
+                    role, tabs = "admin", set(access.TAB_KEYS)   # the tables are not there yet: do not lock anyone out
+                # The Super Admin only watches (users, admins, permissions). The Admin Portal belongs to the clients.
+                if role == "superadmin":
+                    return JSONResponse({"detail": "The Super Admin does not use the Admin Portal. Open the Super Admin portal.",
+                                         "home": "/super/dashboard"}, status_code=403)
+                if need and role == "admin" and not any(t in tabs for t in need):
                     return JSONResponse({"detail": "This tab is locked. You have to pay to use it. Ask the Super Admin to turn it on.",
                                          "locked_tab": need[0]}, status_code=403)
         if sub.startswith("u:") or (sub and ":" not in sub):
